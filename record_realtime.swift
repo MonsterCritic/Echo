@@ -1955,7 +1955,40 @@ func startRecording() {
     input.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tapBlock)
     engine.prepare()
     do {
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            // -10868 with no pin set: this engine has gone stale against the
+            // audio hardware (seen after hours of uptime, 2026-12-17). It never
+            // recovers in place, and until now the hold just captured nothing,
+            // with no caption — ten seconds of speech gone, twice in a row,
+            // before the dead-capture check restarted the process. A NEW engine
+            // starts fine, exactly as the live mic switch found; so build one
+            // now, inside this hold, and keep the same tap.
+            log("engine start failed: \(error) — retrying on a fresh engine")
+            engine.inputNode.removeTap(onBus: 0)
+            var started = false
+            for (i, wait) in [0, 300_000, 600_000].enumerated() {
+                usleep(useconds_t(wait))
+                let fresh = AVAudioEngine()
+                let fmt = fresh.inputNode.outputFormat(forBus: 0)
+                guard fmt.sampleRate > 0, fmt.channelCount > 0 else { continue }
+                fresh.inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tapBlock)
+                fresh.prepare()
+                do {
+                    try fresh.start()
+                    engine = fresh
+                    started = true
+                    log("fresh engine started on attempt \(i + 1)")
+                    break
+                } catch {
+                    fresh.inputNode.removeTap(onBus: 0)
+                    log("fresh engine attempt \(i + 1) failed: \(error)")
+                }
+            }
+            if !started { throw error }
+        }
+        let input = engine.inputNode
         let ms = Int(Date().timeIntervalSince(pressedAt) * 1000)
         finishEngineWatch(watch)
         log("recording started (in: \(nodeFormat.sampleRate)Hz, delay: \(s.delay), \(ms)ms after press)")
@@ -1982,6 +2015,12 @@ func startRecording() {
     catch {
         finishEngineWatch(watch)
         log("engine start failed: \(error)")
+        // Say so at once, in the caption, instead of letting the speaker talk
+        // into nothing. And start a clean process as soon as this hold is
+        // handed off, rather than after a second lost dictation.
+        restartAfterHandoff = true
+        LiveHUD.shared.show()
+        LiveHUD.shared.showError("Microphone didn't start. Release Globe and try again.")
 
         // -10868 (FormatNotSupported) here means an input pin is configured.
         // Merely setting kAudioOutputUnitProperty_CurrentDevice on this engine's
@@ -1996,6 +2035,10 @@ func startRecording() {
         }
     }
 }
+
+/// Set when this hold could not open the microphone at all; the process exits
+/// once the hold is handed off.
+var restartAfterHandoff = false
 
 func stopRecording() {
     stateLock.lock()
@@ -2027,6 +2070,10 @@ func stopRecording() {
         // Nothing at all, from a hold long enough that there should have been
         // something. A brief tap is not evidence of anything, so it doesn't count.
         let held = -recordingStartedAt.timeIntervalSinceNow
+        if restartAfterHandoff {
+            log("the microphone would not start — exiting so launchd starts a clean recorder")
+            exit(1)
+        }
         if bytes == 0 && held >= 1.0 {
             deadCaptures += 1
             log("captured nothing after \(String(format: "%.1f", held))s (\(deadCaptures)/\(deadCaptureLimit))")
