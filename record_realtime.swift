@@ -1537,6 +1537,48 @@ let switchSignals: [DispatchSourceSignal] = [(SIGUSR1, 1), (SIGUSR2, -1)].map { 
 /// keeps it instead of pulling the old one back a second later. If the new mic
 /// will not start, everything goes back to the old one and the recording goes
 /// on — a failed switch must never cost the dictation.
+/// Reopen the CURRENT default input on a fresh engine, mid-hold.
+///
+/// For a microphone that opened but delivers digital silence — every sample
+/// exactly zero. Seen in 3 of 12 holds on 2026-12-17 (Studio Display mic, with
+/// AirPods and an iPhone also offering inputs): the engine runs, buffers
+/// arrive on time, and they are all zeros, so the whole dictation was silently
+/// empty. A real microphone never produces exact zeros, even in a quiet room.
+func reopenInput(reason: String) {
+    switchLock.lock()
+    if switchingInput { switchLock.unlock(); return }
+    switchingInput = true
+    switchLock.unlock()
+    defer { switchLock.lock(); switchingInput = false; switchLock.unlock() }
+
+    stateLock.lock(); let live = isRecording; stateLock.unlock()
+    guard live, let tap = micTapBlock else { return }
+    let name = defaultInputDeviceID().flatMap { deviceName($0) } ?? "?"
+    log("reopening the input (\(reason)) — default is \(name)")
+    let began = Date()
+    engine.inputNode.removeTap(onBus: 0)
+    engine.stop()
+    for (i, wait) in [0, 300_000, 600_000].enumerated() {
+        usleep(useconds_t(wait))
+        let fresh = AVAudioEngine()
+        let fmt = fresh.inputNode.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { continue }
+        fresh.inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tap)
+        fresh.prepare()
+        do {
+            try fresh.start()
+            engine = fresh
+            log("input reopened on attempt \(i + 1) after \(Int(-began.timeIntervalSinceNow * 1000))ms")
+            return
+        } catch {
+            fresh.inputNode.removeTap(onBus: 0)
+            log("reopen attempt \(i + 1) failed: \(error)")
+        }
+    }
+    log("could not reopen the input")
+    LiveHUD.shared.showError("Microphone isn't sending sound. Release Globe and try again.")
+}
+
 func switchInput(step: Int) {
     switchLock.lock()
     if switchingInput { switchLock.unlock(); log("input switch: ignored, one already in progress"); return }
@@ -1898,6 +1940,9 @@ func startRecording() {
     converter = nil                 // rebuilt below from the first real buffer
     var loggedFirst = false
     var hudShown = false
+    // Consecutive buffers of exact digital silence, and reopens this hold.
+    var zeroRun = 0
+    var reopens = 0
     // Named so a device switch can put it back after tearing the graph down.
     let tapBlock: AVAudioNodeTapBlock = { buffer, _ in
         // Build the converter from the buffer we are actually handed, so a device
@@ -1943,6 +1988,15 @@ func startRecording() {
                     log("caption: suppressed — Globe was tapped, not held")
                 }
             }
+        }
+        // ~0.5s of nothing but zeros: the device is open but not delivering.
+        // Reopen it, at most twice per hold.
+        let allZero = pcm.withUnsafeBytes { raw in raw.allSatisfy { $0 == 0 } }
+        zeroRun = allZero ? zeroRun + 1 : 0
+        if zeroRun == 5 && reopens < 2 {
+            reopens += 1
+            zeroRun = 0
+            DispatchQueue.global().async { reopenInput(reason: "digital silence") }
         }
         let lvl = micLevel(pcm)
         meterPeak = max(meterPeak, lvl)
