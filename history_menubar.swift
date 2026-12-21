@@ -52,9 +52,12 @@ let recorderLabel   = "com.echo.context-helper.record-realtime"
 // headset that reconnects comes back with a different one while the name holds.
 /// Read by the recorder about once a second; missing means on.
 let micAlwaysOnFile = NSString(string: "~/Library/Application Support/Echo/mic_always_on").expandingTildeInPath
-func micAlwaysOn() -> Bool {
-    guard let raw = try? String(contentsOfFile: micAlwaysOnFile, encoding: .utf8) else { return true }
-    return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+/// "0" off, "10" / "30" minutes after the last Globe press, or "all".
+/// Missing, or the older "1", means 10 minutes.
+func micReadySetting() -> String {
+    let raw = (try? String(contentsOfFile: micAlwaysOnFile, encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return (raw.isEmpty || raw == "1") ? "10" : raw
 }
 
 let preferredInputFile = NSString(string: "~/Library/Application Support/Echo/preferred_input")
@@ -536,14 +539,24 @@ class StatusController: NSObject, NSMenuDelegate {
         micMenu.addItem(follow)
 
         micMenu.addItem(NSMenuItem.separator())
-        let ready = NSMenuItem(title: "Keep Microphone Ready",
-                               action: #selector(toggleMicReady), keyEquivalent: "")
-        ready.target = self
-        ready.state = micAlwaysOn() ? .on : .off
-        ready.toolTip = "Keeps the mic open for 30 minutes after each Globe press, so recording "
-            + "starts the instant Globe goes down, including the moment just before. Then it "
-            + "goes to standby until the next press. Audio outside a dictation is discarded. "
-            + "Off for Bluetooth mics. Shows the orange mic indicator while ready."
+        let setting = micReadySetting()
+        let readyTitle: String = ["0": "Off", "all": "Always"][setting] ?? "\(setting) min"
+        let ready = NSMenuItem(title: "Keep Microphone Ready: \(readyTitle)", action: nil, keyEquivalent: "")
+        ready.toolTip = "Keeps the mic open after each Globe press, so recording starts the instant "
+            + "Globe goes down, including the moment just before. After the chosen time with no "
+            + "press it goes to standby until the next one. Audio outside a dictation is "
+            + "discarded. Off for Bluetooth mics. Shows the orange mic indicator while ready."
+        let readyMenu = NSMenu()
+        for (code, title) in [("10", "10 Minutes After Use"), ("30", "30 Minutes After Use"),
+                              ("all", "Always"), ("0", "Off")] {
+            if code == "0" { readyMenu.addItem(NSMenuItem.separator()) }
+            let item = NSMenuItem(title: title, action: #selector(pickMicReady(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = code
+            item.state = (code == setting) ? .on : .off
+            readyMenu.addItem(item)
+        }
+        ready.submenu = readyMenu
         micMenu.addItem(ready)
 
         micMenu.addItem(NSMenuItem.separator())
@@ -866,11 +879,11 @@ class StatusController: NSObject, NSMenuDelegate {
     }
 
     /// No restart: record_realtime reads the tier when it opens each session.
-    @objc func toggleMicReady() {
-        let next = micAlwaysOn() ? "0" : "1"
+    @objc func pickMicReady(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
         try? FileManager.default.createDirectory(atPath: (micAlwaysOnFile as NSString).deletingLastPathComponent,
                                                  withIntermediateDirectories: true)
-        try? (next + "\n").write(toFile: micAlwaysOnFile, atomically: true, encoding: .utf8)
+        try? (code + "\n").write(toFile: micAlwaysOnFile, atomically: true, encoding: .utf8)
     }
 
     @objc func pickDelay(_ sender: NSMenuItem) {

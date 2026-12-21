@@ -1933,10 +1933,15 @@ func openMic(why: String) -> MicCapture? {
 // open keeps them in low-quality call mode, so those open on press as before.
 let alwaysOnFile = NSString(string: "~/Library/Application Support/Echo/mic_always_on").expandingTildeInPath
 
-func alwaysOnWanted() -> Bool {
-    guard let raw = try? String(contentsOfFile: alwaysOnFile, encoding: .utf8) else { return true }
-    return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+/// The file holds "0" (off), a number of minutes ("10", "30") or "all" (no
+/// standby). Missing, or the older "1", means 10 minutes.
+func alwaysOnSetting() -> String {
+    let raw = (try? String(contentsOfFile: alwaysOnFile, encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return (raw.isEmpty || raw == "1") ? "10" : raw
 }
+
+func alwaysOnWanted() -> Bool { alwaysOnSetting() != "0" }
 
 func isBluetooth(_ dev: AudioDeviceID) -> Bool {
     var t = UInt32(0); var sz = UInt32(4)
@@ -1994,13 +1999,18 @@ func keepMicOpen() -> Bool {
 
 var alwaysOnRetryAfter = Date.distantPast
 
-/// The mic stays ready only this long after the last Globe press; then it goes
-/// to standby (closed, no orange dot) until the next press, which opens it the
-/// slow way once and starts a new window. Nothing opens it at launch.
-let readyWindow: TimeInterval = 30 * 60
+/// The mic stays ready only this long after the last Globe press (menubar:
+/// 10 min, 30 min or always); then it goes to standby (closed, no orange dot)
+/// until the next press, which opens it the slow way once and starts a new
+/// window. Nothing opens it at launch.
 var lastGlobePress = Date.distantPast
 
-func withinReadyWindow() -> Bool { -lastGlobePress.timeIntervalSinceNow < readyWindow }
+func withinReadyWindow() -> Bool {
+    let v = alwaysOnSetting()
+    if v == "all" { return lastGlobePress != .distantPast }
+    let minutes = Double(v) ?? 10
+    return -lastGlobePress.timeIntervalSinceNow < minutes * 60
+}
 
 /// Once a second, between holds: open, close or reopen the always-on mic to
 /// match the setting and the current default input. On its own thread — the
@@ -2017,7 +2027,7 @@ func maintainMic() {
     let def = defaultInputDeviceID()
     var reason: String?
     if !alwaysOnWanted() { reason = "turned off" }
-    else if !withinReadyWindow() { reason = "standby — no Globe press for 30 min" }
+    else if !withinReadyWindow() { reason = "standby — no Globe press for \(alwaysOnSetting()) min" }
     else if def == nil { reason = "no input device" }
     else if isBluetooth(def!) { reason = "the input is Bluetooth (\(deviceName(def!) ?? "?"))" }
     if let r = reason {
