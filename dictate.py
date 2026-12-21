@@ -501,6 +501,55 @@ def _chat(url: str, key: str, payload: dict, timeout: float) -> str:
         return data["choices"][0]["message"]["content"]
 
 
+# Set when Cerebras refuses for billing; it is skipped until this file is older
+# than CEREBRAS_COOLDOWN, rather than asked (and refused) twice per dictation.
+CEREBRAS_DOWN_FLAG  = "/tmp/echo_cerebras_down"
+CEREBRAS_COOLDOWN   = 600
+
+# An OpenAI answer that has not arrived by then is usually a stuck request,
+# not a slow one: one hung for the full 60s timeout on 2026-12-17. A second,
+# identical request is sent alongside it, and whichever answers first wins.
+HEDGE_AFTER_S = 3.0
+
+
+def _cerebras_down() -> bool:
+    try:
+        return time.time() - os.path.getmtime(CEREBRAS_DOWN_FLAG) < CEREBRAS_COOLDOWN
+    except OSError:
+        return False
+
+
+def _hedged(call, hedge_after: float, limit: float):
+    """Run call(); if it has not answered after hedge_after seconds, run it again
+    in parallel and return whichever succeeds first."""
+    done = threading.Event()
+    results: list = []
+    errors: list = []
+
+    def run():
+        try:
+            r = call()
+            results.append(r)
+            done.set()
+        except Exception as e:
+            errors.append(e)
+            if len(errors) >= started[0]:
+                done.set()
+
+    started = [1]
+    threading.Thread(target=run, daemon=True).start()
+    if not done.wait(hedge_after):
+        log(f"no answer after {hedge_after:.0f}s — sending the request again alongside it")
+        started[0] = 2
+        threading.Thread(target=run, daemon=True).start()
+        done.wait(limit - hedge_after)
+    if results:
+        return results[0]
+    if errors:
+        raise errors[0]
+    raise TimeoutError(f"no answer in {limit:.0f}s")
+
+
 def _prettify_call(text: str, api_key: str, system_prompt: str) -> str:
     messages = [
         {"role": "system", "content": system_prompt},
@@ -508,7 +557,7 @@ def _prettify_call(text: str, api_key: str, system_prompt: str) -> str:
                                       + f"<transcript>\n{text}\n</transcript>"},
     ]
     cerebras_key = load_env("CEREBRAS_API_KEY")
-    if cerebras_key:
+    if cerebras_key and not _cerebras_down():
         try:
             t = time.monotonic()
             out = _chat(CEREBRAS_URL, cerebras_key, {
@@ -526,11 +575,22 @@ def _prettify_call(text: str, api_key: str, system_prompt: str) -> str:
         except Exception as e:
             detail = e.read().decode()[:200] if isinstance(e, urllib.error.HTTPError) else str(e)
             log(f"cerebras failed ({detail}) — falling back to OpenAI")
-    return _chat("https://api.openai.com/v1/chat/completions", api_key, {
+            if "payment_required" in detail or "quota" in detail:
+                try:
+                    open(CEREBRAS_DOWN_FLAG, "w").close()
+                    os.utime(CEREBRAS_DOWN_FLAG, None)
+                except OSError:
+                    pass
+                log(f"cerebras is out of credit — using OpenAI only for the next "
+                    f"{CEREBRAS_COOLDOWN // 60} min")
+    t = time.monotonic()
+    out = _hedged(lambda: _chat("https://api.openai.com/v1/chat/completions", api_key, {
         "model": OPENAI_PRETTIFY_MODEL,
         "max_tokens": 4096,
         "messages": messages,
-    }, timeout=60)
+    }, timeout=20), hedge_after=HEDGE_AFTER_S, limit=20)
+    log(f"openai {OPENAI_PRETTIFY_MODEL}: {time.monotonic() - t:.2f}s")
+    return out
 
 
 # ── OS glue ───────────────────────────────────────────────────────────────────
@@ -1270,7 +1330,9 @@ def process_dictation(t0: float, early: EarlyTranslation | None = None):
                 return
             clean = None
             if early and _same_text(early.text, raw) and early.lang == output_language():
-                clean = early.wait()
+                # Bounded: the early request can be the one that is stuck. Past
+                # this, translating afresh (itself hedged) is the faster way out.
+                clean = early.wait(timeout=HEDGE_AFTER_S + 1.0)
                 if clean is not None:
                     log(f"early translation matched the final transcript — used it "
                         f"(started {t0 - early.started:.2f}s before the transcript was final)")
