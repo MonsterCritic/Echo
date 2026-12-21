@@ -1556,25 +1556,13 @@ func reopenInput(reason: String) {
     let name = defaultInputDeviceID().flatMap { deviceName($0) } ?? "?"
     log("reopening the input (\(reason)) — default is \(name)")
     let began = Date()
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
-    for (i, wait) in [0, 300_000, 600_000].enumerated() {
-        usleep(useconds_t(wait))
-        let fresh = AVAudioEngine()
-        let fmt = fresh.inputNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { continue }
-        fresh.inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tap)
-        fresh.prepare()
-        do {
-            try fresh.start()
-            engine = fresh
-            log("input reopened on attempt \(i + 1) after \(Int(-began.timeIntervalSinceNow * 1000))ms")
-            return
-        } catch {
-            fresh.inputNode.removeTap(onBus: 0)
-            log("reopen attempt \(i + 1) failed: \(error)")
-        }
+    mic?.stop()
+    if let m = openMic(tap: tap, why: "reopen") {
+        mic = m
+        log("input reopened after \(Int(-began.timeIntervalSinceNow * 1000))ms")
+        return
     }
+    mic = nil
     log("could not reopen the input")
     LiveHUD.shared.showError("Microphone isn't sending sound. Release Globe and try again.")
 }
@@ -1598,23 +1586,15 @@ func switchInput(step: Int) {
     log("input switch: \(devices[i].name) → \(next.name)  (order: \(devices.map(\.name).joined(separator: ", ")))")
 
     func startFresh() -> Bool {
-        let fresh = AVAudioEngine()
-        let fmt = fresh.inputNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { return false }
-        fresh.inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tap)
-        fresh.prepare()
-        do { try fresh.start() } catch {
+        do { mic = try MicCapture(tap: tap); return true } catch {
             log("input switch: \(next.name) would not start — \(error)")
-            fresh.inputNode.removeTap(onBus: 0)
+            mic = nil
             return false
         }
-        engine = fresh
-        return true
     }
 
     let began = Date()
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
+    mic?.stop()
     guard setDefaultInputDevice(next.id) else {
         log("input switch: macOS refused \(next.name)")
         _ = startFresh()
@@ -1772,7 +1752,167 @@ func pinInputDevice() {
 // fresh engine on the new device rather than restarting this one (see
 // switchInput). Restarting the same engine on a new device failed with -10868
 // every time — the engine stays bound to the device it was created on.
-var engine = AVAudioEngine()
+var mic: MicCapture?
+
+/// The default input, opened directly through an AUHAL unit.
+///
+/// Was an AVAudioEngine until 2026-12-21. Measured on the Studio Display mic,
+/// from start to first audio: the engine took 0.86-0.94s cold and 0.24-0.27s
+/// when the mic was already running for another app; the device itself, opened
+/// directly, 0.46-0.49s cold and 0.05-0.07s warm. The difference is the engine
+/// building a "CADefaultDeviceAggregate" device on every start. Everything said
+/// in that gap was lost, so it is gone now. The cold ~0.44s that remains is the
+/// microphone's own power-up.
+///
+/// Delivers ~100ms AVAudioPCMBuffers (mono Float32 at the device rate) to the
+/// same tap block the engine used, on a serial queue rather than the realtime
+/// I/O thread, so the converter, sessions and meter downstream are unchanged.
+final class MicCapture {
+    enum Failure: Error { case noComponent, status(String, OSStatus), noFormat }
+
+    private var unit: AudioUnit?
+    let device: AudioDeviceID
+    let format: AVAudioFormat
+    private let deviceChannels: UInt32
+    private let tap: AVAudioNodeTapBlock
+    private let queue = DispatchQueue(label: "echo.mic", qos: .userInteractive)
+    // Render target, allocated once: AudioUnitRender writes the device's
+    // channels here, deinterleaved.
+    private let renderBuffer: AVAudioPCMBuffer
+    private var pending: [Float] = []
+    private let chunkFrames: Int
+
+    init(tap: @escaping AVAudioNodeTapBlock) throws {
+        guard let dev = defaultInputDeviceID() else { throw Failure.noFormat }
+        device = dev
+        self.tap = tap
+        var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
+                                             componentSubType: kAudioUnitSubType_HALOutput,
+                                             componentManufacturer: kAudioUnitManufacturer_Apple,
+                                             componentFlags: 0, componentFlagsMask: 0)
+        guard let comp = AudioComponentFindNext(nil, &desc) else { throw Failure.noComponent }
+        var u: AudioUnit?
+        var st = AudioComponentInstanceNew(comp, &u)
+        guard st == noErr, let au = u else { throw Failure.status("new", st) }
+        unit = au
+        var one: UInt32 = 1, zero: UInt32 = 0
+        AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &one, 4)
+        AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &zero, 4)
+        var d = dev
+        st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                  &d, UInt32(MemoryLayout<AudioDeviceID>.size))
+        guard st == noErr else { AudioComponentInstanceDispose(au); throw Failure.status("device", st) }
+
+        // The device's own format on the input side; the client side asks for the
+        // same rate and channel count as Float32 deinterleaved (AUHAL does not
+        // resample input).
+        var devFmt = AudioStreamBasicDescription()
+        var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        st = AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &devFmt, &sz)
+        guard st == noErr, devFmt.mSampleRate > 0, devFmt.mChannelsPerFrame > 0 else {
+            AudioComponentInstanceDispose(au); throw Failure.noFormat
+        }
+        deviceChannels = devFmt.mChannelsPerFrame
+        guard let client = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: devFmt.mSampleRate,
+                                         channels: deviceChannels, interleaved: false),
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: devFmt.mSampleRate,
+                                       channels: 1, interleaved: false),
+              let rb = AVAudioPCMBuffer(pcmFormat: client, frameCapacity: 8192) else {
+            AudioComponentInstanceDispose(au); throw Failure.noFormat
+        }
+        var cfmt = client.streamDescription.pointee
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+                                  &cfmt, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        guard st == noErr else { AudioComponentInstanceDispose(au); throw Failure.status("format", st) }
+        format = mono
+        renderBuffer = rb
+        chunkFrames = Int(devFmt.mSampleRate / 10)
+        pending.reserveCapacity(chunkFrames * 2)
+
+        var cb = AURenderCallbackStruct(inputProc: { ref, flags, ts, bus, frames, _ in
+            Unmanaged<MicCapture>.fromOpaque(ref).takeUnretainedValue().render(flags, ts, bus, frames)
+        }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        AudioUnitSetProperty(au, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+                             &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        st = AudioUnitInitialize(au)
+        guard st == noErr else { AudioComponentInstanceDispose(au); throw Failure.status("init", st) }
+        st = AudioOutputUnitStart(au)
+        guard st == noErr else {
+            AudioUnitUninitialize(au); AudioComponentInstanceDispose(au); unit = nil
+            throw Failure.status("start", st)
+        }
+    }
+
+    private func render(_ flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+                        _ ts: UnsafePointer<AudioTimeStamp>, _ bus: UInt32, _ frames: UInt32) -> OSStatus {
+        guard let au = unit, frames <= renderBuffer.frameCapacity else { return noErr }
+        renderBuffer.frameLength = frames
+        let abl = renderBuffer.mutableAudioBufferList
+        let ablp = UnsafeMutableAudioBufferListPointer(abl)
+        for i in 0..<ablp.count { ablp[i].mDataByteSize = frames * 4 }
+        let st = AudioUnitRender(au, flags, ts, bus, frames, abl)
+        guard st == noErr, let ch = renderBuffer.floatChannelData else { return st }
+        // The first channel is the microphone; any others are discarded, as the
+        // engine's mono conversion effectively did.
+        pending.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: Int(frames)))
+        if pending.count >= chunkFrames {
+            let chunk = pending
+            pending.removeAll(keepingCapacity: true)
+            let fmt = format, tap = self.tap
+            queue.async {
+                guard let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(chunk.count)) else { return }
+                out.frameLength = AVAudioFrameCount(chunk.count)
+                chunk.withUnsafeBufferPointer { src in
+                    out.floatChannelData![0].update(from: src.baseAddress!, count: chunk.count)
+                }
+                tap(out, AVAudioTime(hostTime: mach_absolute_time()))
+            }
+        }
+        return noErr
+    }
+
+    func stop() {
+        guard let au = unit else { return }
+        unit = nil
+        AudioOutputUnitStop(au)
+        AudioUnitUninitialize(au)
+        AudioComponentInstanceDispose(au)
+        // The unit is stopped, so `pending` is ours now: hand over the last
+        // partial chunk too — it holds the final word of the dictation.
+        let rest = pending
+        pending.removeAll()
+        let fmt = format, tap = self.tap
+        if !rest.isEmpty {
+            queue.async {
+                guard let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(rest.count)) else { return }
+                out.frameLength = AVAudioFrameCount(rest.count)
+                rest.withUnsafeBufferPointer { src in
+                    out.floatChannelData![0].update(from: src.baseAddress!, count: rest.count)
+                }
+                tap(out, AVAudioTime(hostTime: mach_absolute_time()))
+            }
+        }
+        queue.sync {}            // let the last chunks through before returning
+    }
+
+    deinit { stop() }
+}
+
+/// Open the default input for `tap`, retrying on a new unit (0, 300, 600ms) —
+/// the failures seen in practice were transient, around device changes.
+func openMic(tap: @escaping AVAudioNodeTapBlock, why: String) -> MicCapture? {
+    for (i, wait) in [0, 300_000, 600_000].enumerated() {
+        usleep(useconds_t(wait))
+        do {
+            let m = try MicCapture(tap: tap)
+            if i > 0 { log("\(why): mic opened on attempt \(i + 1)") }
+            return m
+        } catch {
+            log("\(why): mic attempt \(i + 1) failed — \(error)")
+        }
+    }
+    return nil
+}
 /// The current recording's audio handler, kept so a fresh engine can be given
 /// the very same one: same converter, same sessions, nothing for them to notice.
 var micTapBlock: AVAudioNodeTapBlock?
@@ -1818,8 +1958,7 @@ func cancelDictation() {
     isRecording = false
     stateLock.unlock()
 
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
+    mic?.stop(); mic = nil
     session?.close(); session = nil
     closePreview()
     meterPeak = 0
@@ -1891,6 +2030,9 @@ func startRecording() {
     // wasn't open yet. It now appears from the audio tap on the first buffer that
     // actually reaches us, so the HUD being visible means we really are listening.
     let pressedAt = Date()
+    if let m = (try? FileManager.default.attributesOfItem(atPath: "/tmp/rewrite_record_start"))?[.modificationDate] as? Date {
+        log("hold: start flag seen \(Int(pressedAt.timeIntervalSince(m) * 1000))ms after the key went down")
+    }
     LiveHUD.shared.clearError()
     try? FileManager.default.removeItem(atPath: apiErrorPath)
     recordingStartedAt = pressedAt
@@ -1912,32 +2054,12 @@ func startRecording() {
     }
     pinSettled.signal()   // keep it available for later recordings
 
-    log("hold: session opened, reading the input")
-    let input = engine.inputNode
-    let nodeFormat = input.outputFormat(forBus: 0)
-
-    // A device that isn't ready reports a zero format, and handing that to the
-    // engine is another way to die. Skip the recording instead, and still raise
-    // the ready flag so dictate.py doesn't wait for a handoff that never comes.
-    guard nodeFormat.sampleRate > 0, nodeFormat.channelCount > 0 else {
-        finishEngineWatch(watch)
-        log("input not ready (\(nodeFormat.sampleRate)Hz, \(nodeFormat.channelCount)ch) — skipping this recording")
-        stateLock.lock(); isRecording = false; stateLock.unlock()
-        LiveHUD.shared.hide()
-        try? "".write(toFile: transcriptPath, atomically: true, encoding: .utf8)
-        FileManager.default.createFile(atPath: readyFlag, contents: Data())
-        s.close(); session = nil; closePreview()
-        return
+    func phase(_ what: String) {
+        log("hold: \(what) at \(Int(Date().timeIntervalSince(pressedAt) * 1000))ms")
     }
+    phase("sessions created, pin settled")
 
-    // Pass nil, never a format we read ourselves. Pinning a different input
-    // device changes this node's format, and installTap raises an Objective-C
-    // exception when the format handed to it disagrees with the node's own:
-    // "Failed to create tap due to format mismatch". Swift cannot catch that, so
-    // it terminated the daemon outright and KeepAlive restarted it straight into
-    // the same crash — the recorder ceased to exist the moment a mic was pinned.
-    // nil means "use whatever this node is on right now".
-    converter = nil                 // rebuilt below from the first real buffer
+    converter = nil                 // rebuilt from the first real buffer
     var loggedFirst = false
     var hudShown = false
     // Consecutive buffers of exact digital silence, and reopens this hold.
@@ -2006,88 +2128,25 @@ func startRecording() {
         stateLock.lock(); sentBytes += pcm.count; stateLock.unlock()
     }
     micTapBlock = tapBlock
-    input.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tapBlock)
-    engine.prepare()
-    do {
-        do {
-            try engine.start()
-        } catch {
-            // -10868 with no pin set: this engine has gone stale against the
-            // audio hardware (seen after hours of uptime, 2026-12-17). It never
-            // recovers in place, and until now the hold just captured nothing,
-            // with no caption — ten seconds of speech gone, twice in a row,
-            // before the dead-capture check restarted the process. A NEW engine
-            // starts fine, exactly as the live mic switch found; so build one
-            // now, inside this hold, and keep the same tap.
-            log("engine start failed: \(error) — retrying on a fresh engine")
-            engine.inputNode.removeTap(onBus: 0)
-            var started = false
-            for (i, wait) in [0, 300_000, 600_000].enumerated() {
-                usleep(useconds_t(wait))
-                let fresh = AVAudioEngine()
-                let fmt = fresh.inputNode.outputFormat(forBus: 0)
-                guard fmt.sampleRate > 0, fmt.channelCount > 0 else { continue }
-                fresh.inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tapBlock)
-                fresh.prepare()
-                do {
-                    try fresh.start()
-                    engine = fresh
-                    started = true
-                    log("fresh engine started on attempt \(i + 1)")
-                    break
-                } catch {
-                    fresh.inputNode.removeTap(onBus: 0)
-                    log("fresh engine attempt \(i + 1) failed: \(error)")
-                }
-            }
-            if !started { throw error }
-        }
-        let input = engine.inputNode
-        let ms = Int(Date().timeIntervalSince(pressedAt) * 1000)
-        finishEngineWatch(watch)
-        log("recording started (in: \(nodeFormat.sampleRate)Hz, delay: \(s.delay), \(ms)ms after press)")
 
-        // Publish which device is actually being heard, for the caption to show.
-        // Once per recording, off the HUD's refresh path.
-        if let unit = input.audioUnit {
-            var dev = AudioDeviceID(0)
-            var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
-            if AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                    kAudioUnitScope_Global, 0, &dev, &sz) == noErr,
-               var name = deviceName(dev) {
-                // When the engine follows the system default it reports an internal
-                // aggregate ("CADefaultDeviceAggregate-3338-0"), which is true but
-                // unreadable. Resolve it to the device that aggregate stands for.
-                if name.hasPrefix("CADefaultDeviceAggregate"),
-                   let def = defaultInputDeviceID(), let real = deviceName(def) {
-                    name = real
-                }
-                try? name.write(toFile: actualInputFile, atomically: true, encoding: .utf8)
-            }
-        }
-    }
-    catch {
+    guard let m = openMic(tap: tapBlock, why: "hold") else {
         finishEngineWatch(watch)
-        log("engine start failed: \(error)")
+        log("the microphone would not open")
         // Say so at once, in the caption, instead of letting the speaker talk
         // into nothing. And start a clean process as soon as this hold is
         // handed off, rather than after a second lost dictation.
         restartAfterHandoff = true
         LiveHUD.shared.show()
         LiveHUD.shared.showError("Microphone didn't start. Release Globe and try again.")
-
-        // -10868 (FormatNotSupported) here means an input pin is configured.
-        // Merely setting kAudioOutputUnitProperty_CurrentDevice on this engine's
-        // input unit at startup leaves the graph unable to start at all, and it
-        // does not recover in-process: switching the unit back to the system
-        // default and resetting the engine fails identically. So the pin is not
-        // just ineffective, it is fatal to capture, and the only cure is removing
-        // it and restarting. Say so plainly rather than leaving silent recordings.
-        if let want = preferredInputName() {
-            log("PIN IS BREAKING CAPTURE: '\(want)' is pinned and this engine cannot start.")
-            log("Remove it — menubar → Microphone → System Default — then restart the recorder.")
-        }
+        return
     }
+    mic = m
+    finishEngineWatch(watch)
+    let name = deviceName(m.device) ?? "?"
+    log("recording started (\(name), \(Int(m.format.sampleRate))Hz, delay: \(s.delay), "
+        + "\(Int(Date().timeIntervalSince(pressedAt) * 1000))ms after press)")
+    // Which device is being heard, for the caption to show.
+    try? name.write(toFile: actualInputFile, atomically: true, encoding: .utf8)
 }
 
 /// Set when this hold could not open the microphone at all; the process exits
@@ -2107,8 +2166,7 @@ func stopRecording() {
         if !busy { break }
         usleep(20_000)
     }
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
+    mic?.stop(); mic = nil
     log("stopped — streamed \(bytes) bytes of PCM"
         + String(format: "  (meter peak %.2f)", Double(meterPeak)))
     meterPeak = 0
