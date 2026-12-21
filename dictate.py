@@ -1293,7 +1293,8 @@ def process_dictation(t0: float, early: EarlyTranslation | None = None):
     # than landing on the paste. (The hold-time osascript usually warms it
     # already, but this covers the case where it went cold.)
     prewarm_system_events()
-    play_sound("Morse")
+    # No sound here: the recorder's "go" click marks the start, and the
+    # caption's spinner shows the work after release.
 
     spoken = ""
     if REALTIME_MODE:

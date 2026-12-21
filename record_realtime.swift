@@ -1564,7 +1564,8 @@ func reopenInput(reason: String) {
     log("reopening the input (\(reason)) — default is \(name)")
     let began = Date()
     mic?.stop()
-    if let m = openMic(tap: tap, why: "reopen") {
+    _ = tap
+    if let m = openMic(why: "reopen") {
         mic = m
         log("input reopened after \(Int(-began.timeIntervalSinceNow * 1000))ms")
         return
@@ -1593,7 +1594,8 @@ func switchInput(step: Int) {
     log("input switch: \(devices[i].name) → \(next.name)  (order: \(devices.map(\.name).joined(separator: ", ")))")
 
     func startFresh() -> Bool {
-        do { mic = try MicCapture(tap: tap); return true } catch {
+        _ = tap
+        do { mic = try MicCapture(tap: micRouter); return true } catch {
             log("input switch: \(next.name) would not start — \(error)")
             mic = nil
             return false
@@ -1907,7 +1909,8 @@ final class MicCapture {
 
 /// Open the default input for `tap`, retrying on a new unit (0, 300, 600ms) —
 /// the failures seen in practice were transient, around device changes.
-func openMic(tap: @escaping AVAudioNodeTapBlock, why: String) -> MicCapture? {
+func openMic(why: String) -> MicCapture? {
+    let tap = micRouter
     for (i, wait) in [0, 300_000, 600_000].enumerated() {
         usleep(useconds_t(wait))
         do {
@@ -1920,6 +1923,115 @@ func openMic(tap: @escaping AVAudioNodeTapBlock, why: String) -> MicCapture? {
     }
     return nil
 }
+
+// ── Always-on microphone ─────────────────────────────────────────────────────
+// The Studio Display mic needs ~0.44s to power up from cold, and everything
+// said in that time was lost. With this on (the default; menubar toggle), the
+// mic stays open between dictations: a press starts recording at once, and the
+// last ~0.4s before it is kept too. Audio outside a hold goes nowhere but a
+// small rolling buffer. Never for a Bluetooth input: holding an AirPods mic
+// open keeps them in low-quality call mode, so those open on press as before.
+let alwaysOnFile = NSString(string: "~/Library/Application Support/Echo/mic_always_on").expandingTildeInPath
+
+func alwaysOnWanted() -> Bool {
+    guard let raw = try? String(contentsOfFile: alwaysOnFile, encoding: .utf8) else { return true }
+    return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+}
+
+func isBluetooth(_ dev: AudioDeviceID) -> Bool {
+    var t = UInt32(0); var sz = UInt32(4)
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                       mScope: kAudioObjectPropertyScopeGlobal,
+                                       mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(dev, &a, 0, nil, &sz, &t) == noErr else { return false }
+    return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+}
+
+/// Every mic chunk lands here. During a hold it goes to the hold's tap block;
+/// otherwise into the pre-roll, the last few chunks before a press. The first
+/// chunk after a hold attaches carries the pre-roll in ahead of it, on the
+/// mic's own queue, so the order is never mixed.
+let routerLock = NSLock()
+var holdTap: AVAudioNodeTapBlock?
+var preRoll: [AVAudioPCMBuffer] = []
+let preRollChunks = 4                       // ~0.4s at 100ms a chunk
+var lastChunkAt = Date.distantPast
+
+let micRouter: AVAudioNodeTapBlock = { buf, when in
+    routerLock.lock()
+    lastChunkAt = Date()
+    guard let t = holdTap else {
+        preRoll.append(buf)
+        if preRoll.count > preRollChunks { preRoll.removeFirst() }
+        routerLock.unlock()
+        return
+    }
+    let pre = preRoll
+    preRoll.removeAll()
+    routerLock.unlock()
+    for b in pre { t(b, when) }
+    t(buf, when)
+}
+
+/// Route the mic to a hold. Returns whether the always-on mic is live now.
+func attachHold(_ t: @escaping AVAudioNodeTapBlock) -> Bool {
+    routerLock.lock(); defer { routerLock.unlock() }
+    let live = -lastChunkAt.timeIntervalSinceNow < 0.5
+    if !live { preRoll.removeAll() }        // not recent: not "just before the press"
+    holdTap = t
+    return live
+}
+
+func detachHold() {
+    routerLock.lock(); holdTap = nil; preRoll.removeAll(); routerLock.unlock()
+}
+
+/// Whether the mic should stay open after this hold.
+func keepMicOpen() -> Bool {
+    guard alwaysOnWanted(), let m = mic else { return false }
+    return !isBluetooth(m.device)
+}
+
+var alwaysOnRetryAfter = Date.distantPast
+
+/// Once a second, between holds: open, close or reopen the always-on mic to
+/// match the setting and the current default input. On its own thread — the
+/// CoreAudio calls here have hung before, and must never stall the Globe key.
+func maintainMic() {
+    stateLock.lock(); let rec = isRecording; stateLock.unlock()
+    if rec { return }
+    switchLock.lock()
+    if switchingInput { switchLock.unlock(); return }
+    switchingInput = true
+    switchLock.unlock()
+    defer { switchLock.lock(); switchingInput = false; switchLock.unlock() }
+
+    let def = defaultInputDeviceID()
+    var reason: String?
+    if !alwaysOnWanted() { reason = "turned off" }
+    else if def == nil { reason = "no input device" }
+    else if isBluetooth(def!) { reason = "the input is Bluetooth (\(deviceName(def!) ?? "?"))" }
+    if let r = reason {
+        if let m = mic { m.stop(); mic = nil; detachHold(); log("always-on mic closed: \(r)") }
+        return
+    }
+    if let m = mic {
+        routerLock.lock(); let quiet = -lastChunkAt.timeIntervalSinceNow; routerLock.unlock()
+        if m.device == def! && quiet < 2 { return }
+        log(m.device != def! ? "always-on mic: the default input changed — reopening"
+                             : "always-on mic: no audio for \(Int(quiet))s — reopening")
+        m.stop(); mic = nil
+    }
+    guard Date() >= alwaysOnRetryAfter else { return }
+    if let m = openMic(why: "always-on") {
+        mic = m
+        log("always-on mic open: \(deviceName(m.device) ?? "?")")
+    } else {
+        alwaysOnRetryAfter = Date().addingTimeInterval(30)
+        log("always-on mic would not open — retrying in 30s")
+    }
+}
+
 /// The current recording's audio handler, kept so a fresh engine can be given
 /// the very same one: same converter, same sessions, nothing for them to notice.
 var micTapBlock: AVAudioNodeTapBlock?
@@ -1965,7 +2077,7 @@ func cancelDictation() {
     isRecording = false
     stateLock.unlock()
 
-    mic?.stop(); mic = nil
+    if keepMicOpen() { detachHold() } else { mic?.stop(); mic = nil; detachHold() }
     session?.close(); session = nil
     closePreview()
     meterPeak = 0
@@ -2136,7 +2248,24 @@ func startRecording() {
     }
     micTapBlock = tapBlock
 
-    guard let m = openMic(tap: tapBlock, why: "hold") else {
+    // The always-on mic may be mid-reopen on its maintenance thread.
+    for _ in 0..<75 {
+        switchLock.lock(); let busy = switchingInput; switchLock.unlock()
+        if !busy { break }
+        usleep(20_000)
+    }
+    if attachHold(tapBlock), let m = mic {
+        if FileManager.default.fileExists(atPath: startFlag) { AudioServicesPlaySystemSound(goClick) }
+        finishEngineWatch(watch)
+        let name = deviceName(m.device) ?? "?"
+        log("recording started (\(name), always-on, with ~0.4s before the press, "
+            + "\(Int(Date().timeIntervalSince(pressedAt) * 1000))ms after press)")
+        try? name.write(toFile: actualInputFile, atomically: true, encoding: .utf8)
+        return
+    }
+    mic?.stop(); mic = nil
+    guard let m = openMic(why: "hold") else {
+        detachHold()
         finishEngineWatch(watch)
         log("the microphone would not open")
         // Say so at once, in the caption, instead of letting the speaker talk
@@ -2173,6 +2302,8 @@ func stopRecording() {
     isRecording = false
     let bytes = sentBytes
     stateLock.unlock()
+    // How long Globe was held, taken now — before the waits below.
+    let heldFor = -recordingStartedAt.timeIntervalSinceNow
 
     // A mic switch mid-flight is swapping engines; let it land first.
     for _ in 0..<100 {
@@ -2180,14 +2311,27 @@ func stopRecording() {
         if !busy { break }
         usleep(20_000)
     }
-    mic?.stop(); mic = nil
+    if keepMicOpen() {
+        // The mic keeps running: wait for the chunk that holds the moment of
+        // release (chunks are 100ms) before letting go of the stream.
+        usleep(150_000)
+        detachHold()
+    } else {
+        mic?.stop(); mic = nil      // flushes the last partial chunk first
+        detachHold()
+    }
     log("stopped — streamed \(bytes) bytes of PCM"
         + String(format: "  (meter peak %.2f)", Double(meterPeak)))
     meterPeak = 0
     guard let s = session else { return }
     // Committing an empty buffer is an API error; skip it and hand off empty.
-    if bytes < 4800 {          // < 100ms at 24kHz/16-bit
-        log("too little audio (\(bytes) bytes) — skipping commit")
+    // A Globe TAP is AI Rewrite, not dictation. With the always-on mic a tap
+    // still carries ~0.4s from before the press, which can hold the end of
+    // whatever was being said — never transcribe and paste that.
+    let wasTap = heldFor < hudMinHoldSeconds
+    if bytes < 4800 || wasTap {          // < 100ms at 24kHz/16-bit, or a tap
+        log(wasTap ? "Globe was tapped, not held — discarding the audio"
+                   : "too little audio (\(bytes) bytes) — skipping commit")
         LiveHUD.shared.hide()
         try? "".write(toFile: transcriptPath, atomically: true, encoding: .utf8)
         FileManager.default.createFile(atPath: readyFlag, contents: Data())
@@ -2344,6 +2488,19 @@ let pollThread = Thread {
 _ = goClick
 pollThread.qualityOfService = .userInteractive
 pollThread.start()
+
+let micThread = Thread {
+    sleep(2)
+    while true {
+        sleep(1)
+        maintainMic()
+    }
+}
+// High priority on purpose: at .utility, the first open sat inside
+// coreaudiod for 40s+ (2026-12-21) while a hold's open at .userInteractive
+// finished in seconds.
+micThread.qualityOfService = .userInteractive
+micThread.start()
 
 // ── Graceful shutdown ────────────────────────────────────────────────────────
 for sig in [SIGTERM, SIGINT, SIGHUP] {

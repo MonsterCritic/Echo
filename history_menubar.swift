@@ -50,6 +50,13 @@ let recorderLabel   = "com.echo.context-helper.record-realtime"
 // ── Remembering the chosen microphone ────────────────────────────────────────
 // Stored by NAME, not by CoreAudio id: ids are assigned per connection, so a
 // headset that reconnects comes back with a different one while the name holds.
+/// Read by the recorder about once a second; missing means on.
+let micAlwaysOnFile = NSString(string: "~/Library/Application Support/Echo/mic_always_on").expandingTildeInPath
+func micAlwaysOn() -> Bool {
+    guard let raw = try? String(contentsOfFile: micAlwaysOnFile, encoding: .utf8) else { return true }
+    return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+}
+
 let preferredInputFile = NSString(string: "~/Library/Application Support/Echo/preferred_input")
                          .expandingTildeInPath
 
@@ -529,6 +536,16 @@ class StatusController: NSObject, NSMenuDelegate {
         micMenu.addItem(follow)
 
         micMenu.addItem(NSMenuItem.separator())
+        let ready = NSMenuItem(title: "Keep Microphone Ready",
+                               action: #selector(toggleMicReady), keyEquivalent: "")
+        ready.target = self
+        ready.state = micAlwaysOn() ? .on : .off
+        ready.toolTip = "Keeps the mic open between dictations so recording starts the instant "
+            + "Globe goes down, including the moment just before. Audio outside a dictation "
+            + "is discarded. Off for Bluetooth mics. Shows the orange mic indicator."
+        micMenu.addItem(ready)
+
+        micMenu.addItem(NSMenuItem.separator())
         let note = NSMenuItem(title: preferred == nil
                                 ? "Sets the macOS input device"
                                 : "Kept selected when devices change",
@@ -848,6 +865,13 @@ class StatusController: NSObject, NSMenuDelegate {
     }
 
     /// No restart: record_realtime reads the tier when it opens each session.
+    @objc func toggleMicReady() {
+        let next = micAlwaysOn() ? "0" : "1"
+        try? FileManager.default.createDirectory(atPath: (micAlwaysOnFile as NSString).deletingLastPathComponent,
+                                                 withIntermediateDirectories: true)
+        try? (next + "\n").write(toFile: micAlwaysOnFile, atomically: true, encoding: .utf8)
+    }
+
     @objc func pickDelay(_ sender: NSMenuItem) {
         guard let code = sender.representedObject as? String else { return }
         setTranscribeDelay(code)
