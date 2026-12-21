@@ -547,7 +547,7 @@ class StatusController: NSObject, NSMenuDelegate {
             + "press it goes to standby until the next one. Audio outside a dictation is "
             + "discarded. Off for Bluetooth mics. Shows the orange mic indicator while ready."
         let readyMenu = NSMenu()
-        for (code, title) in [("10", "10 Minutes After Use"), ("30", "30 Minutes After Use"),
+        for (code, title) in [("5", "5 Minutes After Use"), ("10", "10 Minutes After Use"), ("30", "30 Minutes After Use"),
                               ("all", "Always"), ("0", "Off")] {
             if code == "0" { readyMenu.addItem(NSMenuItem.separator()) }
             let item = NSMenuItem(title: title, action: #selector(pickMicReady(_:)), keyEquivalent: "")
