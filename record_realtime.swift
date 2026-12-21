@@ -1988,11 +1988,19 @@ func detachHold() {
 
 /// Whether the mic should stay open after this hold.
 func keepMicOpen() -> Bool {
-    guard alwaysOnWanted(), let m = mic else { return false }
+    guard alwaysOnWanted(), withinReadyWindow(), let m = mic else { return false }
     return !isBluetooth(m.device)
 }
 
 var alwaysOnRetryAfter = Date.distantPast
+
+/// The mic stays ready only this long after the last Globe press; then it goes
+/// to standby (closed, no orange dot) until the next press, which opens it the
+/// slow way once and starts a new window. Nothing opens it at launch.
+let readyWindow: TimeInterval = 30 * 60
+var lastGlobePress = Date.distantPast
+
+func withinReadyWindow() -> Bool { -lastGlobePress.timeIntervalSinceNow < readyWindow }
 
 /// Once a second, between holds: open, close or reopen the always-on mic to
 /// match the setting and the current default input. On its own thread — the
@@ -2009,6 +2017,7 @@ func maintainMic() {
     let def = defaultInputDeviceID()
     var reason: String?
     if !alwaysOnWanted() { reason = "turned off" }
+    else if !withinReadyWindow() { reason = "standby — no Globe press for 30 min" }
     else if def == nil { reason = "no input device" }
     else if isBluetooth(def!) { reason = "the input is Bluetooth (\(deviceName(def!) ?? "?"))" }
     if let r = reason {
@@ -2155,6 +2164,7 @@ func startRecording() {
     LiveHUD.shared.clearError()
     try? FileManager.default.removeItem(atPath: apiErrorPath)
     recordingStartedAt = pressedAt
+    lastGlobePress = pressedAt
 
     let s = RealtimeSession(key: apiKey)
     s.start()

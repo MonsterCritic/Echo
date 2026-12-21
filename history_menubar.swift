@@ -540,9 +540,10 @@ class StatusController: NSObject, NSMenuDelegate {
                                action: #selector(toggleMicReady), keyEquivalent: "")
         ready.target = self
         ready.state = micAlwaysOn() ? .on : .off
-        ready.toolTip = "Keeps the mic open between dictations so recording starts the instant "
-            + "Globe goes down, including the moment just before. Audio outside a dictation "
-            + "is discarded. Off for Bluetooth mics. Shows the orange mic indicator."
+        ready.toolTip = "Keeps the mic open for 30 minutes after each Globe press, so recording "
+            + "starts the instant Globe goes down, including the moment just before. Then it "
+            + "goes to standby until the next press. Audio outside a dictation is discarded. "
+            + "Off for Bluetooth mics. Shows the orange mic indicator while ready."
         micMenu.addItem(ready)
 
         micMenu.addItem(NSMenuItem.separator())
