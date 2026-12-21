@@ -538,7 +538,19 @@ class StatusController: NSObject, NSMenuDelegate {
         follow.toolTip = "Stop remembering a microphone; use whatever macOS selects."
         micMenu.addItem(follow)
 
+
         micMenu.addItem(NSMenuItem.separator())
+        let note = NSMenuItem(title: preferred == nil
+                                ? "Sets the macOS input device"
+                                : "Kept selected when devices change",
+                              action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        micMenu.addItem(note)
+
+        micRoot.submenu = micMenu
+        menu.addItem(micRoot)
+
+        // ── How long the mic stays ready after a press ───────────────────────
         let setting = micReadySetting()
         let readyTitle: String = ["0": "Off", "all": "Always"][setting] ?? "\(setting) min"
         let ready = NSMenuItem(title: "Keep Microphone Ready: \(readyTitle)", action: nil, keyEquivalent: "")
@@ -557,18 +569,7 @@ class StatusController: NSObject, NSMenuDelegate {
             readyMenu.addItem(item)
         }
         ready.submenu = readyMenu
-        micMenu.addItem(ready)
-
-        micMenu.addItem(NSMenuItem.separator())
-        let note = NSMenuItem(title: preferred == nil
-                                ? "Sets the macOS input device"
-                                : "Kept selected when devices change",
-                              action: nil, keyEquivalent: "")
-        note.isEnabled = false
-        micMenu.addItem(note)
-
-        micRoot.submenu = micMenu
-        menu.addItem(micRoot)
+        menu.addItem(ready)
 
         // ── Language of the pasted text ──────────────────────────────────────
         let lang = pastedLanguage()
