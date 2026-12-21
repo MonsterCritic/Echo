@@ -66,12 +66,17 @@ PROVISIONAL_PATH = "/tmp/rewrite_transcript.provisional"
 OPENAI_TRANSLATE_MODEL  = "whisper-1"
 OPENAI_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
 OPENAI_PRETTIFY_MODEL   = "gpt-4.1-mini"
-# Translation + tidy-up runs on Cerebras when a CEREBRAS_API_KEY is in .env:
-# gpt-oss-120b there answers far faster than gpt-4.1-mini does on OpenAI, and
+# Translation + tidy-up runs on gpt-oss-120b at Groq or Cerebras when their key
+# is in .env: it answers far faster than gpt-4.1-mini does on OpenAI, and
 # this call is most of the wait between release and paste. OpenAI stays as the
 # fallback, so a Cerebras outage or quota error costs time, not the dictation.
-CEREBRAS_PRETTIFY_MODEL = "gpt-oss-120b"
-CEREBRAS_URL            = "https://api.cerebras.ai/v1/chat/completions"
+# (name, .env key, endpoint, model), tried in this order.
+FAST_PROVIDERS = [
+    ("groq",     "GROQ_API_KEY",     "https://api.groq.com/openai/v1/chat/completions",
+     "openai/gpt-oss-120b"),
+    ("cerebras", "CEREBRAS_API_KEY", "https://api.cerebras.ai/v1/chat/completions",
+     "gpt-oss-120b"),
+]
 
 PRETTIFY_SYSTEM_PROMPT = (
     "You receive a raw speech-to-text transcript inside <transcript> tags.\n\n"
@@ -501,10 +506,10 @@ def _chat(url: str, key: str, payload: dict, timeout: float) -> str:
         return data["choices"][0]["message"]["content"]
 
 
-# Set when Cerebras refuses for billing; it is skipped until this file is older
-# than CEREBRAS_COOLDOWN, rather than asked (and refused) twice per dictation.
-CEREBRAS_DOWN_FLAG  = "/tmp/echo_cerebras_down"
-CEREBRAS_COOLDOWN   = 600
+# Set when a provider refuses for billing or rate limits; it is skipped until
+# its flag is older than PROVIDER_COOLDOWN, rather than asked (and refused)
+# twice per dictation.
+PROVIDER_COOLDOWN = 600
 
 # An OpenAI answer that has not arrived by then is usually a stuck request,
 # not a slow one: one hung for the full 60s timeout on 2026-12-17. A second,
@@ -512,11 +517,23 @@ CEREBRAS_COOLDOWN   = 600
 HEDGE_AFTER_S = 3.0
 
 
-def _cerebras_down() -> bool:
+def _provider_flag(name: str) -> str:
+    return f"/tmp/echo_{name}_down"
+
+
+def _provider_down(name: str) -> bool:
     try:
-        return time.time() - os.path.getmtime(CEREBRAS_DOWN_FLAG) < CEREBRAS_COOLDOWN
+        return time.time() - os.path.getmtime(_provider_flag(name)) < PROVIDER_COOLDOWN
     except OSError:
         return False
+
+
+def _mark_provider_down(name: str):
+    try:
+        open(_provider_flag(name), "w").close()
+        os.utime(_provider_flag(name), None)
+    except OSError:
+        pass
 
 
 def _hedged(call, hedge_after: float, limit: float):
@@ -556,33 +573,33 @@ def _prettify_call(text: str, api_key: str, system_prompt: str) -> str:
         {"role": "user",   "content": vocabulary_note()
                                       + f"<transcript>\n{text}\n</transcript>"},
     ]
-    cerebras_key = load_env("CEREBRAS_API_KEY")
-    if cerebras_key and not _cerebras_down():
+    # Fast gpt-oss-120b hosts first, in order, each only if its key is in .env
+    # and it has not just refused for billing; OpenAI is the last resort.
+    for name, key_var, url, model in FAST_PROVIDERS:
+        key = load_env(key_var)
+        if not key or _provider_down(name):
+            continue
         try:
             t = time.monotonic()
-            out = _chat(CEREBRAS_URL, cerebras_key, {
-                "model": CEREBRAS_PRETTIFY_MODEL,
+            out = _hedged(lambda: _chat(url, key, {
+                "model": model,
                 "max_completion_tokens": 4096,
                 # A reasoning model: low effort keeps it to a short think,
                 # which is all a translation needs.
                 "reasoning_effort": "low",
                 "messages": messages,
-            }, timeout=20)
-            log(f"cerebras {CEREBRAS_PRETTIFY_MODEL}: {time.monotonic() - t:.2f}s")
+            }, timeout=10), hedge_after=HEDGE_AFTER_S, limit=10)
+            log(f"{name} {model}: {time.monotonic() - t:.2f}s")
             if out and out.strip():
                 return out
-            log("cerebras returned nothing — falling back to OpenAI")
+            log(f"{name} returned nothing — trying the next provider")
         except Exception as e:
             detail = e.read().decode()[:200] if isinstance(e, urllib.error.HTTPError) else str(e)
-            log(f"cerebras failed ({detail}) — falling back to OpenAI")
-            if "payment_required" in detail or "quota" in detail:
-                try:
-                    open(CEREBRAS_DOWN_FLAG, "w").close()
-                    os.utime(CEREBRAS_DOWN_FLAG, None)
-                except OSError:
-                    pass
-                log(f"cerebras is out of credit — using OpenAI only for the next "
-                    f"{CEREBRAS_COOLDOWN // 60} min")
+            log(f"{name} failed ({detail}) — trying the next provider")
+            if any(w in detail for w in ("payment_required", "quota", "rate_limit", "insufficient")):
+                _mark_provider_down(name)
+                log(f"{name} is out of credit or rate-limited — skipped for the next "
+                    f"{PROVIDER_COOLDOWN // 60} min")
     t = time.monotonic()
     out = _hedged(lambda: _chat("https://api.openai.com/v1/chat/completions", api_key, {
         "model": OPENAI_PRETTIFY_MODEL,
