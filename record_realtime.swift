@@ -23,6 +23,7 @@
 // LaunchAgent is loaded (and dictate.py has REALTIME_MODE = True).
 
 import AVFoundation
+import AudioToolbox
 import AppKit
 import Foundation
 
@@ -34,6 +35,12 @@ _ = activityToken
 
 // ── Paths / config ─────────────────────────────────────────────────────────────
 let startFlag      = "/tmp/rewrite_record_start"
+/// Loaded once at launch, so playing it costs nothing at the moment it matters.
+let goClick: SystemSoundID = {
+    var id: SystemSoundID = 0
+    AudioServicesCreateSystemSoundID(URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff") as CFURL, &id)
+    return id
+}()
 let readyFlag      = "/tmp/rewrite_record.ready"
 let transcriptPath = "/tmp/rewrite_transcript.txt"
 // The text as it stood at release, written before the final transcript exists.
@@ -2141,6 +2148,13 @@ func startRecording() {
         return
     }
     mic = m
+    // The "go" click: the mic is capturing from this instant, so this is when
+    // speech stops being lost. Played here rather than with the caption, which
+    // rises in later on purpose. Skipped if Globe is already up — that was a
+    // tap (AI Rewrite, which has its own Tink), not a dictation.
+    if FileManager.default.fileExists(atPath: startFlag) {
+        AudioServicesPlaySystemSound(goClick)
+    }
     finishEngineWatch(watch)
     let name = deviceName(m.device) ?? "?"
     log("recording started (\(name), \(Int(m.format.sampleRate))Hz, delay: \(s.delay), "
@@ -2327,6 +2341,7 @@ let pollThread = Thread {
         usleep(50_000)   // 50ms → ≤50ms hotkey latency
     }
 }
+_ = goClick
 pollThread.qualityOfService = .userInteractive
 pollThread.start()
 
