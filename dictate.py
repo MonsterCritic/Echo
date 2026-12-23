@@ -653,6 +653,62 @@ def field_paste_enabled() -> bool:
         return False
 
 
+# Auto send, switched from the caption: once the text is ready, paste it into the
+# field the dictation started in and press Return. Read at delivery, so it can be
+# switched on or off any time up to release.
+AUTO_SEND_FILE = os.path.expanduser("~/Library/Application Support/Echo/auto_send")
+
+
+def auto_send_enabled() -> bool:
+    try:
+        with open(AUTO_SEND_FILE) as f:
+            return f.read().strip().lower() in ("on", "1", "true", "yes")
+    except OSError:
+        return False
+
+
+def auto_send(t0: float) -> str:
+    """Have the capture helper paste what is on the clipboard and submit it.
+
+    "SENT", "PASTED" (it is in the field, unsent), or "FAILED" (nothing was
+    pasted: deliver it the ordinary way, without sending).
+    """
+    global _focus_capture
+    proc, _focus_capture = _focus_capture, None
+    if proc is None:
+        log("auto send: no field was captured — inserting without sending")
+        return "FAILED"
+    if proc.poll() is not None:
+        why = (proc.stderr.read() or "").strip() if proc.stderr else ""
+        log(f"auto send: no field captured ({why or 'helper exited early'}) — inserting without sending")
+        return "FAILED"
+    tmp = HANDOFF_PATH + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write("send\n")
+        os.replace(tmp, HANDOFF_PATH)
+    except OSError as e:
+        log(f"auto send: handoff write failed: {e}")
+        proc.kill()
+        return "FAILED"
+    try:
+        out, err = proc.communicate(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        log("auto send: the helper did not finish in 8s")
+    out, err = (out or "").strip(), (err or "").strip()
+    if proc.returncode == 7:
+        log(f"auto send: {out}  [+{time.monotonic()-t0:.2f}s]")
+        return "SENT"
+    if proc.returncode == 8 or "stage:pasting" in err:
+        log(f"auto send: pasted but not sent ({out or 'helper stopped'})")
+        return "PASTED"
+    why = " ".join(l for l in err.splitlines() if not l.startswith("stage:"))
+    log(f"auto send: could not return to the field ({why or f'exit {proc.returncode}'}) — inserting without sending")
+    return "FAILED"
+
+
 def start_focus_capture():
     """Remember the text field being dictated into, for the length of the hold.
 
@@ -1064,6 +1120,18 @@ def _finish_dictation(raw: str, clean: str, t0: float):
 
     # This dictation is the one that gets delivered now.
     cancel_pending_insert()
+
+    if auto_send_enabled():
+        saved = read_clipboard()
+        write_clipboard(clean)
+        outcome = auto_send(t0)
+        if outcome != "FAILED":
+            threading.Thread(target=_delayed_restore, args=(saved, clean)).start()
+            if outcome == "PASTED":
+                notify("Inserted, not sent", "Echo couldn't confirm it was safe to press Return.")
+            return
+        write_clipboard(saved)
+        notify("Auto send skipped", "Echo couldn't get back to the field you started in.")
 
     # Back into the field the hold started in, if focus wandered off during the
     # hold or the translation — so the paste lands there, caret and all.

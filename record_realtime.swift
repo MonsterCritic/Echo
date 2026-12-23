@@ -110,9 +110,12 @@ enum HUDIcon {
     <rect x="5" y="1" width="6" height="9" rx="3" stroke="#333333" stroke-width="2"/>
     """)
     static let trash = load("""
-    <path d="M15 5H13L12 15H4L3 5H1" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="square" stroke-linejoin="round"/>
-    <path d="M5 2L6 1H10L11 2" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M3 5H13" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="square" stroke-linejoin="round"/>
+    <path d="M14 3L13.0449 12.5509C13.015 12.8497 12.9749 13.1558 12.8148 13.4098C12.1955 14.3922 10.4382 15 8 15C5.23858 15 3.22618 14.2496 3 13L2 3" stroke="#333333" stroke-width="2" stroke-linecap="round"/>
+    <ellipse cx="8" cy="3" rx="6" ry="2" stroke="#333333" stroke-width="2"/>
+    """)
+    static let send = load("""
+    <path d="M15 1L1 6L11 12L15 1Z" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M5 9V13L7.497 10.004" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
     """)
     static let cross = load("""
     <path d="M4 4L12 12" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
@@ -181,9 +184,8 @@ final class HUDIconButton: HUDControl {
     override func layout() { super.layout(); iv.frame = bounds }
 }
 
-/// The microphone being heard: icon and name. A click moves to the next one.
-final class HUDMicChip: HUDControl {
-    override var restingAlpha: CGFloat { 0.07 }
+/// Which microphone is being heard. Only says so: it is picked in the menubar.
+final class HUDMicHint: NSView {
     private let iv = NSImageView()
     let name = NSTextField(labelWithString: "")
     override init(frame: NSRect) {
@@ -192,16 +194,50 @@ final class HUDMicChip: HUDControl {
         iv.imageScaling = .scaleNone
         iv.contentTintColor = .secondaryLabelColor
         name.font = .systemFont(ofSize: 12, weight: .medium)
-        name.textColor = .labelColor
+        name.textColor = .secondaryLabelColor
         name.lineBreakMode = .byTruncatingTail
         addSubview(iv); addSubview(name)
-        toolTip = "Click or scroll to switch the microphone"
+        toolTip = "The microphone in use. Change it in Echo's menu"
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layout() {
         super.layout()
-        iv.frame = NSRect(x: 7, y: (bounds.height - 16) / 2, width: 16, height: 16)
-        name.frame = NSRect(x: 28, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 28 - 8), height: 16)
+        iv.frame = NSRect(x: 2, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        name.frame = NSRect(x: 22, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 22), height: 16)
+    }
+}
+
+/// Auto send, on or off. Filled with the accent color while on: it presses
+/// Return for you, so it must never be on without being noticed.
+final class HUDAutoSend: HUDControl {
+    private let iv = NSImageView()
+    private let title = NSTextField(labelWithString: "Auto send")
+    var isOn = false { didSet { if isOn != oldValue { restyle() } } }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        iv.image = HUDIcon.send
+        iv.imageScaling = .scaleNone
+        title.font = .systemFont(ofSize: 11, weight: .semibold)
+        addSubview(iv); addSubview(title)
+        restyle()
+        toolTip = "When the text is ready, insert it where you started dictating and press Return"
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    private func restyle() {
+        iv.contentTintColor = isOn ? .white : .secondaryLabelColor
+        title.textColor = isOn ? .white : .secondaryLabelColor
+        needsDisplay = true
+    }
+    override func layout() {
+        super.layout()
+        iv.frame = NSRect(x: 8, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        title.frame = NSRect(x: 28, y: (bounds.height - 14) / 2, width: max(0, bounds.width - 30), height: 14)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        (isOn ? NSColor.controlAccentColor.withAlphaComponent(hovering ? 0.85 : 1)
+              : NSColor.labelColor.withAlphaComponent(hovering ? 0.14 : 0.07)).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
     }
 }
 
@@ -252,18 +288,20 @@ final class HUDLanguageSwitch: HUDControl {
     }
 }
 
-/// The caption's right side: language, clear and cancel on one row, the
-/// microphone under them. A block of fixed size, centered in the panel height.
+/// The caption's right side: the microphone, clear and cancel on top; language
+/// and auto send, the two that decide what happens on release, below. A block of
+/// fixed size, centered in the panel height.
 final class HUDControls: NSView {
-    static let width: CGFloat = 156
+    static let width: CGFloat = 176
     let language = HUDLanguageSwitch(frame: .zero)
+    let autoSend = HUDAutoSend(frame: .zero)
     let clear = HUDIconButton(HUDIcon.trash, tip: "Clear the text so far and keep recording")
     let cancel = HUDIconButton(HUDIcon.cross, tip: "Cancel this dictation. Nothing will be pasted")
-    let mic = HUDMicChip(frame: .zero)
+    let mic = HUDMicHint(frame: .zero)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        [language, clear, cancel, mic].forEach(addSubview)
+        [language, autoSend, clear, cancel, mic].forEach(addSubview)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -272,20 +310,19 @@ final class HUDControls: NSView {
         let h: CGFloat = 28, gap: CGFloat = 6
         let bottom = (bounds.height - h * 2 - gap) / 2, top = bottom + h + gap
         let right = bounds.width
-        language.frame = NSRect(x: 0, y: top, width: 84, height: h)
-        clear.frame = NSRect(x: right - h * 2 - 4, y: top, width: h, height: h)
         cancel.frame = NSRect(x: right - h, y: top, width: h, height: h)
-        mic.frame = NSRect(x: 0, y: bottom, width: right, height: h)
+        clear.frame = NSRect(x: right - h * 2 - 2, y: top, width: h, height: h)
+        mic.frame = NSRect(x: 0, y: top, width: right - h * 2 - 8, height: h)
+        language.frame = NSRect(x: 0, y: bottom, width: 76, height: h)
+        autoSend.frame = NSRect(x: 82, y: bottom, width: right - 82, height: h)
     }
 }
 
 /// The panel. A press on one of the controls goes to that control; anywhere
-/// else it drags the window. The wheel and the middle button work over all of
-/// it: scroll switches the microphone, middle-click the language.
+/// else it drags the window. The middle button switches the language anywhere.
 final class HUDContent: NSVisualEffectView {
     enum Drag { case began, moved, ended }
     var interactive = true                   // off while folded into the circle
-    var onScroll: ((NSEvent) -> Void)?
     var onMiddleClick: (() -> Void)?
     /// Pointer position in SCREEN coordinates: the window moves under the
     /// pointer, so window coordinates would chase themselves.
@@ -294,14 +331,13 @@ final class HUDContent: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard interactive, let hit = super.hitTest(point) else { return nil }
         if let t = NSApp.currentEvent?.type,
-           [.scrollWheel, .otherMouseDown, .otherMouseUp].contains(t) { return self }
+           [.otherMouseDown, .otherMouseUp].contains(t) { return self }
         return hit is HUDControl ? hit : self
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onDrag?(.began, NSEvent.mouseLocation) }
     override func mouseDragged(with event: NSEvent) { onDrag?(.moved, NSEvent.mouseLocation) }
     override func mouseUp(with event: NSEvent) { onDrag?(.ended, NSEvent.mouseLocation) }
-    override func scrollWheel(with event: NSEvent) { onScroll?(event) }
     override func otherMouseDown(with event: NSEvent) {
         if event.buttonNumber == 2 { onMiddleClick?() }
     }
@@ -395,7 +431,6 @@ final class LiveHUD {
     private let compactSize = NSSize(width: 300, height: 40)
     private let capsuleMicW: CGFloat = 110
     private var capsuleMic: NSTextField?
-    private var scrollAccum: CGFloat = 0
     private var expanding = false             // any frame animation in flight
     private var queuedHeight: CGFloat?
     private var glideQueued = false
@@ -431,7 +466,7 @@ final class LiveHUD {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.level = .floating                 // above normal windows
-        w.ignoresMouseEvents = false        // buttons, dragging, wheel
+        w.ignoresMouseEvents = false        // buttons, dragging
         w.allowsToolTipsWhenApplicationIsInactive = true   // this process never is active
         w.hasShadow = true
         // Follow the user across Spaces / over fullscreen apps.
@@ -474,7 +509,7 @@ final class LiveHUD {
         c.language.onPick = { [weak self] code in self?.setLanguage(code) }
         c.clear.onClick = { [weak self] _ in self?.clearTranscript() }
         c.cancel.onClick = { _ in DispatchQueue.global().async { cancelDictation() } }
-        c.mic.onClick = { _ in DispatchQueue.global().async { switchInput(step: 1) } }
+        c.autoSend.onClick = { [weak self] _ in self?.toggleAutoSend() }
 
         bg.addSubview(tf)
         bg.addSubview(m)
@@ -492,21 +527,6 @@ final class LiveHUD {
         bg.addSubview(cm)
         capsuleMic = cm
 
-        // One wheel notch is one microphone. Trackpads send a stream of small
-        // deltas, so those are added up and a switch happens per ~30pt of swipe.
-        bg.onScroll = { [weak self] e in
-            guard let self = self else { return }
-            let dy = e.scrollingDeltaY
-            var step = 0
-            if e.hasPreciseScrollingDeltas {
-                if e.phase == .began { self.scrollAccum = 0 }
-                self.scrollAccum += dy
-                if abs(self.scrollAccum) >= 30 { step = self.scrollAccum > 0 ? -1 : 1; self.scrollAccum = 0 }
-            } else if dy != 0 {
-                step = dy > 0 ? -1 : 1
-            }
-            if step != 0 { DispatchQueue.global().async { switchInput(step: step) } }
-        }
         bg.onMiddleClick = { [weak self] in self?.toggleLanguage() }
         bg.onDrag = { [weak self] phase, p in self?.drag(phase, p) }
 
@@ -558,8 +578,26 @@ final class LiveHUD {
         DispatchQueue.main.async { self.refreshBadge() }
     }
 
+    /// "on" or "off"; dictate.py reads it when the text is ready. Stays as set
+    /// until clicked again, unlike the language.
+    private static let autoSendPath =
+        NSString(string: "~/Library/Application Support/Echo/auto_send").expandingTildeInPath
+
+    private func autoSendOn() -> Bool {
+        (try? String(contentsOfFile: Self.autoSendPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "on"
+    }
+
+    func toggleAutoSend() {
+        let on = !autoSendOn()
+        try? (on ? "on\n" : "off\n").write(toFile: Self.autoSendPath, atomically: true, encoding: .utf8)
+        log("caption: auto send \(on ? "on" : "off")")
+        refreshBadge()
+    }
+
     private func refreshBadge() {
         controls?.language.selected = currentLanguage()
+        controls?.autoSend.isOn = autoSendOn()
 
         // Published by the recorder when it opens the device, so this is the mic
         // actually in use rather than the one that was asked for. Deliberately a

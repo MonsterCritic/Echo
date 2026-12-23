@@ -287,6 +287,10 @@ if args.contains("--focus-kind") {
 //   exit 4 — focus is in the field the hold started in; the caller's Cmd+V lands
 //            there. stdout says UNMOVED (it never left) or RESTORED (it was put back)
 //   exit 3 — could not; the caller should fall back to activate-app + Cmd+V
+// When the handoff says "send" (auto send), this pastes and submits by itself —
+// see AutoSend — and the caller must not paste after exit 7 or 8:
+//   exit 7 — pasted and submitted
+//   exit 8 — pasted, but not submitted
 //
 // Delivery is always the caller's Cmd+V, never a direct accessibility write.
 // Writing the selected-text attribute reports success in Chromium editors without
@@ -345,6 +349,9 @@ if let i = args.firstIndex(of: "--capture"), i + 1 < args.count {
     }
     // Where the caret sits now, to put it back if focus wanders off and returns.
     let caret = axAttr(field, kAXSelectedTextRangeAttribute as String)
+    // Which Claude chat this is, if it is one: the app can rebuild a chat's
+    // message box, and the chat's address is what says it is still the same one.
+    let chatURL = enclosingChat(of: field)?.0
 
     // Tell the caption where the field is, so it can sit beside it instead of
     // over it. Written the moment the field is known — the caption appears a
@@ -365,7 +372,9 @@ if let i = args.firstIndex(of: "--capture"), i + 1 < args.count {
     }
     try? FileManager.default.removeItem(atPath: handoff)
 
-    _ = text   // the caller pastes it; the file's arrival is the signal
+    // "send": auto send is on. Everything happens here, in one go. Otherwise the
+    // caller pastes, and the file's arrival is the whole signal.
+    if text.hasPrefix("send") { AutoSend.run(field: field, caret: caret, chatURL: chatURL) }
 
     switch returnFocus(to: field, caret: caret) {
     case .unmoved:  print("UNMOVED:\(lastRole)");  exit(4)
@@ -770,7 +779,104 @@ func postKey(_ key: CGKeyCode, command: Bool) {
     let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)
     let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)
     if command { down?.flags = .maskCommand; up?.flags = .maskCommand }
+    // Explicitly none otherwise: with Globe already down for the next dictation,
+    // or Shift held in another app, Return would not be a plain Return.
+    else { down?.flags = []; up?.flags = [] }
     down?.post(tap: .cghidEventTap); usleep(8_000)
     up?.post(tap: .cghidEventTap); usleep(8_000)
     if command { CGEvent(keyboardEventSource: src, virtualKey: 0x37, keyDown: false)?.post(tap: .cghidEventTap) }
+}
+
+// ── Auto send (--capture with a "send" handoff) ──────────────────────────────
+/// Paste into the field the dictation started in, press Return, and go back to
+/// wherever the user is now.
+///
+/// Return cannot be taken back, so it is pressed only once the field the hold
+/// started in verifiably has focus — in a Claude chat, the same chat too — and
+/// the pasted text has shown up in it. Anything less and the message is left
+/// unsent for the caller to report.
+enum AutoSend {
+    static func run(field: AXUIElement, caret: CFTypeRef?, chatURL: String?) -> Never {
+        func fail(_ why: String) -> Never {
+            FileHandle.standardError.write((why + "\n").data(using: .utf8)!)
+            exit(3)
+        }
+        // This process has waited without a run loop, so NSWorkspace still
+        // believes in whichever app was in front when it started.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        let prevApp = NSWorkspace.shared.frontmostApplication
+        let prevField = prevApp.flatMap { focusedElement(pid: $0.processIdentifier) }
+        let prevCaret = prevField.flatMap { axAttr($0, kAXSelectedTextRangeAttribute as String) }
+
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(field, &pid) == .success else { fail("FIELD_HAS_NO_APP") }
+        let app = AXUIElementCreateApplication(pid)
+        enableAX(app, pid)
+
+        // A rebuilt message box: look the chat up again by its address.
+        var box = field, boxCaret = caret
+        var probe: CFTypeRef?
+        if AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &probe) == .invalidUIElement {
+            guard let url = chatURL, let (_, found) = findChatBox(in: app, url: url) else { fail("FIELD_GONE") }
+            box = found
+            boxCaret = nil
+        }
+
+        let moved: Bool
+        switch returnFocus(to: box, caret: boxCaret) {
+        case .unmoved: moved = false
+        case .restored: moved = true
+        case .failed(let why): goBack(prevApp, prevField, prevCaret, from: pid); fail(why)
+        }
+        if let url = chatURL, enclosingChat(of: box)?.0 != url {
+            goBack(prevApp, prevField, prevCaret, from: pid)
+            fail("DIFFERENT_CHAT")
+        }
+
+        // Both, since web editors do not all keep both up to date. nil only when
+        // the field reports neither.
+        func contents() -> String? {
+            let n = axAttr(box, kAXNumberOfCharactersAttribute as String) as? Int
+            let v = axAttr(box, kAXValueAttribute as String) as? String
+            return n == nil && v == nil ? nil : "\(n ?? -1) \(v ?? "")"
+        }
+        func hasFocus() -> Bool {
+            guard (axAttr(app, kAXFrontmostAttribute as String) as? Bool) == true,
+                  let now = focusedElement(pid: pid) else { return false }
+            return CFEqual(now, box)
+        }
+        guard hasFocus() else { goBack(prevApp, prevField, prevCaret, from: pid); fail("LOST_FOCUS") }
+
+        let before = contents()
+        stage("pasting")                  // from here on the caller must not paste again
+        postKey(0x09, command: true)      // Cmd+V
+        var landed = false
+        if let before = before {
+            let deadline = Date().addingTimeInterval(1.5)
+            while !landed && Date() < deadline {
+                usleep(30_000)
+                if let now = contents(), now != before { landed = true }
+            }
+            usleep(100_000)               // let the editor settle before submitting
+        } else {
+            usleep(350_000)               // it does not report its contents
+            landed = true
+        }
+        let send = landed && hasFocus()
+        if send { postKey(0x24, command: false); usleep(200_000) }   // Return
+        if moved { goBack(prevApp, prevField, prevCaret, from: pid) }
+        print(send ? (moved ? "SENT_AND_RETURNED" : "SENT") : (landed ? "LOST_FOCUS_AFTER_PASTE" : "PASTE_NOT_SEEN"))
+        exit(send ? 7 : 8)
+    }
+
+    /// Back to the app, window and field the user had moved on to.
+    private static func goBack(_ prev: NSRunningApplication?, _ field: AXUIElement?, _ caret: CFTypeRef?, from pid: pid_t) {
+        guard let prev = prev else { return }
+        if prev.processIdentifier != pid {
+            prev.activate(options: [.activateIgnoringOtherApps])
+            usleep(150_000)
+        }
+        guard let field = field else { return }
+        _ = returnFocus(to: field, caret: caret)
+    }
 }
