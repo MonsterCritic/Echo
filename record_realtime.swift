@@ -100,111 +100,207 @@ guard let apiKey = resolveAPIKey() else {
 // independent of how any given app's input behaves — the only interaction with
 // the app remains the single final paste that dictate.py already does.
 //
-// Non-activating + click-through, so the caret stays in the user's input field.
-/// The language strip on the right of the caption. Clicking it switches the
-/// language the dictation will be pasted in.
-/// The controls beside the caption: language, microphone, and clear, stacked top
-/// to bottom. Rows divide the column evenly, so they stay usable whether the
-/// caption is one line or three.
-final class LangStrip: NSView {
-    struct Row {
-        let label: NSTextField
-        let action: (() -> Void)?      // nil = read-only, shown but not clickable
-    }
+// Non-activating, so a click or drag on it leaves the caret alone and the caret stays in the user's input field.
+/// Icons from the design-system library, geometry untouched, at their native
+/// 16px. Loaded as templates so each control tints them.
+enum HUDIcon {
+    static let mic = load("""
+    <path d="M8 13V16" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linejoin="round"/>
+    <path d="M2.08299 8C2.5592 10.8374 5.0275 13 8 13C10.9725 13 13.4408 10.8374 13.917 8" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="5" y="1" width="6" height="9" rx="3" stroke="#333333" stroke-width="2"/>
+    """)
+    static let trash = load("""
+    <path d="M15 5H13L12 15H4L3 5H1" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="square" stroke-linejoin="round"/>
+    <path d="M5 2L6 1H10L11 2" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M3 5H13" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="square" stroke-linejoin="round"/>
+    """)
+    static let cross = load("""
+    <path d="M4 4L12 12" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M12 4L4 12" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    """)
 
-    var rows: [Row] = []
-    var ruleView: NSBox?
-
-    private let textH: CGFloat = 14
-    private let gap: CGFloat = 3
-
-    override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        // Hit-test the labels where they actually are, with the gap split between
-        // neighbours, rather than dividing the column into equal bands — the two
-        // stopped agreeing once the rows became a centred group.
-        for row in rows where row.label.frame.insetBy(dx: 0, dy: -gap / 2 - 2).contains(p) {
-            row.action?()
-            return
-        }
-    }
-
-    /// Swallow the hit so the labels inside don't take the click themselves.
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(convert(point, from: superview)) ? self : nil
-    }
-
-    /// The rows are a tight stack centred in the column, not one row per equal
-    /// band. Dividing the height evenly spread them to the edges — the language
-    /// pinned near the top and CLEAR near the bottom, with the microphone alone in
-    /// the middle — which read as three unrelated things rather than one group.
-    override func layout() {
-        super.layout()
-        ruleView?.frame = NSRect(x: 0, y: 8, width: 1, height: max(bounds.height - 16, 0))
-        guard !rows.isEmpty else { return }
-        let n = CGFloat(rows.count)
-        let groupH = n * textH + (n - 1) * gap
-        var y = (bounds.height + groupH) / 2 - textH      // top label, laid downward
-        for row in rows {
-            row.label.frame = NSRect(x: 0, y: y, width: bounds.width, height: textH)
-            y -= textH + gap
-        }
+    private static func load(_ paths: String) -> NSImage? {
+        let svg = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" "
+                + "xmlns=\"http://www.w3.org/2000/svg\">\(paths)</svg>"
+        let img = NSImage(data: Data(svg.utf8))
+        img?.isTemplate = true
+        return img
     }
 }
 
-/// The caption sits over whatever is being dictated into, so it must not absorb
-/// clicks — except on the strip, which is a control. Everything else reports no
-/// hit at all and the click reaches the app underneath.
-/// The caption's close button. "close-small-16" from the design-system icon
-/// library, geometry untouched; drawn as a template so it takes the caption's
-/// secondary text color.
-final class CloseButton: NSView {
-    var onClick: (() -> Void)?
-    private static let svg = """
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M13 3L3 13M3 3L13 13" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    """
+/// Base for everything clickable in the caption: a rounded fill that brightens
+/// under the pointer. Acts on mouse-up inside, like any button. The caption's
+/// process is never the active app, hence the .activeAlways tracking and
+/// acceptsFirstMouse.
+class HUDControl: NSView {
+    var onClick: ((NSPoint) -> Void)?
+    var restingAlpha: CGFloat { 0 }
+    fileprivate var hovering = false { didSet { hoverChanged(); needsDisplay = true } }
+    fileprivate func hoverChanged() {}
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func viewDidHide() { super.viewDidHide(); hovering = false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}          // claim the press
+    override func mouseUp(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if bounds.contains(p) { onClick?(p) }
+    }
+    /// Take the hit for the labels and images inside.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        !isHidden && frame.contains(point) ? self : nil
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha = hovering ? 0.14 : restingAlpha
+        guard alpha > 0 else { return }
+        NSColor.labelColor.withAlphaComponent(alpha).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+    }
+}
+
+/// A bare icon that gains a background on hover.
+final class HUDIconButton: HUDControl {
+    private let iv = NSImageView()
+    init(_ image: NSImage?, tip: String) {
+        super.init(frame: .zero)
+        iv.image = image
+        iv.imageScaling = .scaleNone
+        iv.contentTintColor = .secondaryLabelColor
+        addSubview(iv)
+        toolTip = tip
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func hoverChanged() { iv.contentTintColor = hovering ? .labelColor : .secondaryLabelColor }
+    override func layout() { super.layout(); iv.frame = bounds }
+}
+
+/// The microphone being heard: icon and name. A click moves to the next one.
+final class HUDMicChip: HUDControl {
+    override var restingAlpha: CGFloat { 0.07 }
+    private let iv = NSImageView()
+    let name = NSTextField(labelWithString: "")
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        iv.image = HUDIcon.mic
+        iv.imageScaling = .scaleNone
+        iv.contentTintColor = .secondaryLabelColor
+        name.font = .systemFont(ofSize: 12, weight: .medium)
+        name.textColor = .labelColor
+        name.lineBreakMode = .byTruncatingTail
+        addSubview(iv); addSubview(name)
+        toolTip = "Click or scroll to switch the microphone"
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layout() {
+        super.layout()
+        iv.frame = NSRect(x: 7, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        name.frame = NSRect(x: 28, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 28 - 8), height: 16)
+    }
+}
+
+/// English / Russian, both always visible, the one that will be pasted filled.
+/// A single word that changed on click never said what else it could be.
+final class HUDLanguageSwitch: HUDControl {
+    private let codes = ["en", "ru"]
+    private let labels = ["EN", "RU"].map { NSTextField(labelWithString: $0) }
+    var selected = "en" { didSet { if selected != oldValue { restyle() } } }
+    var onPick: ((String) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let iv = NSImageView(frame: NSRect(x: (frame.width - 12) / 2, y: (frame.height - 12) / 2,
-                                           width: 12, height: 12))
-        if let img = NSImage(data: Data(Self.svg.utf8)) {
-            img.isTemplate = true
-            iv.image = img
+        for l in labels {
+            l.font = .systemFont(ofSize: 11, weight: .semibold)
+            l.alignment = .center
+            addSubview(l)
         }
-        iv.imageScaling = .scaleProportionallyUpOrDown
-        iv.contentTintColor = .secondaryLabelColor
-        addSubview(iv)
-        toolTip = "Cancel this dictation — nothing will be pasted"
+        restyle()
+        toolTip = "Language of the pasted text. Middle-click anywhere or Globe + Space also switches it"
+        onClick = { [weak self] p in
+            guard let self = self else { return }
+            self.onPick?(self.codes[p.x < self.bounds.midX ? 0 : 1])
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func mouseDown(with event: NSEvent) {}          // claim the press
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    private func restyle() {
+        for (c, l) in zip(codes, labels) { l.textColor = c == selected ? .labelColor : .secondaryLabelColor }
+        needsDisplay = true
+    }
+    private func segment(_ i: Int) -> NSRect {
+        let w = (bounds.width - 4) / 2
+        return NSRect(x: 2 + CGFloat(i) * w, y: 2, width: w, height: bounds.height - 4)
+    }
+    override func layout() {
+        super.layout()
+        for (i, l) in labels.enumerated() {
+            let r = segment(i)
+            l.frame = NSRect(x: r.minX, y: r.midY - 7, width: r.width, height: 14)
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(hovering ? 0.11 : 0.07).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        NSColor.labelColor.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: segment(codes.firstIndex(of: selected) ?? 0), xRadius: 5, yRadius: 5).fill()
     }
 }
 
+/// The caption's right side: language, clear and cancel on one row, the
+/// microphone under them. A block of fixed size, centered in the panel height.
+final class HUDControls: NSView {
+    static let width: CGFloat = 156
+    let language = HUDLanguageSwitch(frame: .zero)
+    let clear = HUDIconButton(HUDIcon.trash, tip: "Clear the text so far and keep recording")
+    let cancel = HUDIconButton(HUDIcon.cross, tip: "Cancel this dictation. Nothing will be pasted")
+    let mic = HUDMicChip(frame: .zero)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        [language, clear, cancel, mic].forEach(addSubview)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let h: CGFloat = 28, gap: CGFloat = 6
+        let bottom = (bounds.height - h * 2 - gap) / 2, top = bottom + h + gap
+        let right = bounds.width
+        language.frame = NSRect(x: 0, y: top, width: 84, height: h)
+        clear.frame = NSRect(x: right - h * 2 - 4, y: top, width: h, height: h)
+        cancel.frame = NSRect(x: right - h, y: top, width: h, height: h)
+        mic.frame = NSRect(x: 0, y: bottom, width: right, height: h)
+    }
+}
+
+/// The panel. A press on one of the controls goes to that control; anywhere
+/// else it drags the window. The wheel and the middle button work over all of
+/// it: scroll switches the microphone, middle-click the language.
 final class HUDContent: NSVisualEffectView {
-    var clickable: NSRect = .zero
+    enum Drag { case began, moved, ended }
+    var interactive = true                   // off while folded into the circle
     var onScroll: ((NSEvent) -> Void)?
     var onMiddleClick: (() -> Void)?
+    /// Pointer position in SCREEN coordinates: the window moves under the
+    /// pointer, so window coordinates would chase themselves.
+    var onDrag: ((Drag, NSPoint) -> Void)?
 
-    // Left clicks pass through everywhere except the control column, so the
-    // caption never blocks what is underneath it. The wheel and the middle
-    // button are taken over the whole panel: scroll switches the microphone,
-    // middle-click switches the language. Neither has a job here otherwise.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let local = convert(point, from: nil)
+        guard interactive, let hit = super.hitTest(point) else { return nil }
         if let t = NSApp.currentEvent?.type,
-           [.scrollWheel, .otherMouseDown, .otherMouseUp].contains(t) {
-            return bounds.contains(local) ? self : nil
-        }
-        guard clickable.contains(local) else { return nil }
-        return super.hitTest(point)
+           [.scrollWheel, .otherMouseDown, .otherMouseUp].contains(t) { return self }
+        return hit is HUDControl ? hit : self
     }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onDrag?(.began, NSEvent.mouseLocation) }
+    override func mouseDragged(with event: NSEvent) { onDrag?(.moved, NSEvent.mouseLocation) }
+    override func mouseUp(with event: NSEvent) { onDrag?(.ended, NSEvent.mouseLocation) }
     override func scrollWheel(with event: NSEvent) { onScroll?(event) }
     override func otherMouseDown(with event: NSEvent) {
         if event.buttonNumber == 2 { onMiddleClick?() }
@@ -273,21 +369,21 @@ final class LiveHUD {
     private var currentHeight: CGFloat = 0
     private let padX: CGFloat = 18
     private let padY: CGFloat = 12
-    // A column down the right for the language, reserved rather than overlaid so a
-    // long caption can never run underneath it. It was briefly a strip along the
-    // TOP, which was wrong twice over: the panel's height is computed as the text
-    // height plus vertical padding, so stealing 18pt from the text field left it
-    // permanently too short for its own content — the first line was clipped, and
-    // the panel appeared to grow strangely. A column takes width, which the text
-    // measurement already accounts for.
-    private let rightW: CGFloat = 150
-    private var badge: NSTextField?
-    private var micLabel: NSTextField?
-    private var strip: LangStrip?
+    // The controls' share of the width, right margin included. Reserved rather
+    // than overlaid, so a long caption can never run underneath them.
+    private let controlsMargin: CGFloat = 12
+    private var rightW: CGFloat { HUDControls.width + controlsMargin }
+    private var controls: HUDControls?
     private var badgeTimer: Timer?
     private let bottomInset: CGFloat = 90
     private var meter: LevelMeter?
-    private var closeButton: CloseButton?
+
+    // Where the caption was dragged to, for the rest of this dictation: its
+    // horizontal middle and the edge that stays put as it changes size. It wins
+    // over the field's position, through the stretch and the loading circle too.
+    private struct Anchor { var x: CGFloat; var y: CGFloat; let pinsTop: Bool; var screen: NSRect }
+    private var dragged: Anchor?
+    private var grab: (pointer: NSPoint, anchor: Anchor)?
 
     // Opens as a small capsule holding only the level meter, and stretches into
     // the full caption when the first words arrive. Until there are words there
@@ -325,7 +421,7 @@ final class LiveHUD {
 
     private func build() {
         // NSPanel, not NSWindow: .nonactivatingPanel only means anything on a panel,
-        // and the strip is clickable now. An ordinary window would activate this
+        // and the caption has controls. An ordinary window would activate this
         // process on click and take focus away from the field being dictated into.
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: minHeight),
                         styleMask: [.borderless, .nonactivatingPanel],
@@ -335,7 +431,8 @@ final class LiveHUD {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.level = .floating                 // above normal windows
-        w.ignoresMouseEvents = false        // only the strip accepts them
+        w.ignoresMouseEvents = false        // buttons, dragging, wheel
+        w.allowsToolTipsWhenApplicationIsInactive = true   // this process never is active
         w.hasShadow = true
         // Follow the user across Spaces / over fullscreen apps.
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -369,60 +466,19 @@ final class LiveHUD {
         tf.alignment = .left
         tf.autoresizingMask = [.width, .height]
 
-        // Which language this dictation will be pasted in. Worth showing while
-        // speaking: the setting can be flipped mid-hold with Globe + Space, and
-        // otherwise the only way to find out which way it went is to finish the
-        // sentence and see what language comes back.
-        // The column: a hairline separator, the language, and a hint that it can be
-        // clicked. Clicking beats reaching for the menubar mid-sentence, and works
-        // when the key combination does not.
-        let col = LangStrip(frame: NSRect(x: width - rightW, y: 0,
-                                          width: rightW, height: minHeight))
-        col.autoresizingMask = [.minXMargin, .height]
-
-        let rule = NSBox(frame: NSRect(x: 0, y: 8, width: 1, height: minHeight - 16))
-        rule.boxType = .separator
-        col.addSubview(rule)
-
-        func row(_ size: CGFloat, _ weight: NSFont.Weight, _ alpha: CGFloat) -> NSTextField {
-            let f = NSTextField(labelWithString: "")
-            f.font = .systemFont(ofSize: size, weight: weight)
-            f.textColor = NSColor.labelColor.withAlphaComponent(alpha)
-            f.alignment = .center
-            f.drawsBackground = false
-            f.cell?.usesSingleLineMode = true
-            f.cell?.lineBreakMode = .byTruncatingTail
-            col.addSubview(f)
-            return f
-        }
-
-        let bd  = row(12, .semibold, 0.75)   // language — click to switch
-        let mic = row(10, .regular, 0.45)    // which microphone is being heard
-        let clr = row(11, .semibold, 0.55)   // discard what has been said so far
-        clr.stringValue = "CLEAR"
-
-        col.rows = [
-            .init(label: bd,  action: { LiveHUD.shared.toggleLanguage() }),
-            // No action: switching device mid-recording was tried and does not work
-            // here — the engine restart fails with -10868 on every device. Knowing
-            // which source is live is the useful half, and a control that cannot
-            // deliver is worse than none.
-            .init(label: mic, action: nil),
-            .init(label: clr, action: { LiveHUD.shared.clearTranscript() }),
-        ]
-        col.ruleView = rule
-        col.needsLayout = true
-        micLabel = mic
+        // Which language this will be pasted in and which microphone is live are
+        // worth showing while speaking: both can change mid-hold, and otherwise
+        // the only way to find out is to finish the sentence and see.
+        let c = HUDControls(frame: NSRect(x: width - rightW, y: 0, width: HUDControls.width, height: minHeight))
+        c.autoresizingMask = [.minXMargin, .height]
+        c.language.onPick = { [weak self] code in self?.setLanguage(code) }
+        c.clear.onClick = { [weak self] _ in self?.clearTranscript() }
+        c.cancel.onClick = { _ in DispatchQueue.global().async { cancelDictation() } }
+        c.mic.onClick = { _ in DispatchQueue.global().async { switchInput(step: 1) } }
 
         bg.addSubview(tf)
         bg.addSubview(m)
-        bg.addSubview(col)
-        // Top-right corner, inside the clickable column.
-        let close = CloseButton(frame: NSRect(x: width - 26, y: minHeight - 26, width: 20, height: 20))
-        close.autoresizingMask = [.minXMargin, .minYMargin]
-        close.onClick = { DispatchQueue.global().async { cancelDictation() } }
-        bg.addSubview(close)
-        closeButton = close
+        bg.addSubview(c)
 
         // The capsule's right side: which microphone is being heard.
         let cm = NSTextField(labelWithString: "")
@@ -452,6 +508,7 @@ final class LiveHUD {
             if step != 0 { DispatchQueue.global().async { switchInput(step: step) } }
         }
         bg.onMiddleClick = { [weak self] in self?.toggleLanguage() }
+        bg.onDrag = { [weak self] phase, p in self?.drag(phase, p) }
 
         let sp = NSProgressIndicator(frame: NSRect(x: (dotSize - 16) / 2, y: (dotSize - 16) / 2,
                                                    width: 16, height: 16))
@@ -461,15 +518,13 @@ final class LiveHUD {
         sp.isHidden = true
         bg.addSubview(sp)
         spinner = sp
-        bg.clickable = col.frame
         w.contentView = bg
         window = w
         label = tf
         meter = m
-        badge = bd
-        strip = col
+        controls = c
         bgView = bg
-        maxHeight = heightFor("X\nX\nX") + padY * 2
+        maxHeight = max(minHeight, heightFor("X\nX\nX") + padY * 2)
     }
 
     /// Update the column immediately, rather than waiting for the next tick.
@@ -481,42 +536,64 @@ final class LiveHUD {
         previewSession?.clearSoFar()
     }
 
-    /// Flip the language from the caption itself. Writes the same file the menubar
+    private static let languagePath =
+        NSString(string: "~/Library/Application Support/Echo/output_language").expandingTildeInPath
+
+    /// Read fresh each time — dictate.py reads the same file per dictation, so
+    /// what the switch says is exactly what will be pasted.
+    private func currentLanguage() -> String {
+        let raw = (try? String(contentsOfFile: Self.languagePath, encoding: .utf8)) ?? ""
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ru") ? "ru" : "en"
+    }
+
+    func toggleLanguage() { setLanguage(currentLanguage() == "ru" ? "en" : "ru") }
+
+    /// Set the language from the caption itself. Writes the same file the menubar
     /// item and Globe + Space write, so all three always agree.
-    func toggleLanguage() {
-        let path = NSString(string: "~/Library/Application Support/Echo/output_language")
-                   .expandingTildeInPath
-        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        let ru = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ru")
-        let next = ru ? "en" : "ru"
-        let dir = (path as NSString).deletingLastPathComponent
+    func setLanguage(_ code: String) {
+        let dir = (Self.languagePath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        try? (next + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-        log("caption: language switched to \(next) by click")
+        try? (code + "\n").write(toFile: Self.languagePath, atomically: true, encoding: .utf8)
+        log("caption: language set to \(code) by click")
         DispatchQueue.main.async { self.refreshBadge() }
     }
 
-    /// Read fresh each time — dictate.py reads the same file per dictation, so
-    /// what the badge says is exactly what will be pasted.
     private func refreshBadge() {
-        let path = NSString(string: "~/Library/Application Support/Echo/output_language")
-                   .expandingTildeInPath
-        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        let ru = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ru")
-        badge?.stringValue = ru ? "RUSSIAN" : "ENGLISH"
+        controls?.language.selected = currentLanguage()
 
         // Published by the recorder when it opens the device, so this is the mic
-        // actually in use rather than the one that was asked for.
-        let micPath = "/tmp/echo_input_actual.txt"
-        var mic = (try? String(contentsOfFile: micPath, encoding: .utf8))?
+        // actually in use rather than the one that was asked for. Deliberately a
+        // file read, not a CoreAudio query: this runs on a timer several times a
+        // second while the caption is up, and CoreAudio is exactly the thing that
+        // has been hanging on this machine.
+        let mic = (try? String(contentsOfFile: "/tmp/echo_input_actual.txt", encoding: .utf8))?
                   .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // Deliberately a file read, not a CoreAudio query: this runs on a timer
-        // several times a second while the caption is up, and CoreAudio is exactly
-        // the thing that has been hanging on this machine.
-        micLabel?.stringValue = mic.isEmpty
-            ? "—"
-            : mic.replacingOccurrences(of: " Microphone", with: "")
-        capsuleMic?.stringValue = micLabel?.stringValue ?? ""
+        let shown = mic.isEmpty ? "—" : mic.replacingOccurrences(of: " Microphone", with: "")
+        controls?.mic.name.stringValue = shown
+        capsuleMic?.stringValue = shown
+    }
+
+    /// Move with the pointer. The anchor is where the drag began plus how far the
+    /// pointer has gone, so stopping at a screen edge and coming back stays exact.
+    private func drag(_ phase: HUDContent.Drag, _ p: NSPoint) {
+        guard let w = window, !dot else { grab = nil; return }
+        switch phase {
+        case .began:
+            // Keep growing the way it already does: down when it sits below the
+            // field, up when it sits above one or at the bottom of the screen.
+            let top = dragged?.pinsTop ?? (fieldSide == true)
+            grab = (p, Anchor(x: w.frame.midX, y: top ? w.frame.maxY : w.frame.minY, pinsTop: top, screen: .zero))
+        case .moved:
+            guard let g = grab else { return }
+            let dx = p.x - g.pointer.x, dy = p.y - g.pointer.y
+            if dragged == nil && hypot(dx, dy) < 3 { return }     // a click, not a drag
+            guard let screen = (NSScreen.screens.first { $0.frame.contains(p) } ?? w.screen)?.visibleFrame else { return }
+            dragged = Anchor(x: g.anchor.x + dx, y: g.anchor.y + dy, pinsTop: g.anchor.pinsTop, screen: screen)
+            glideQueued = false
+            reposition(height: currentHeight)          // held until any animation ends
+        case .ended:
+            grab = nil
+        }
     }
 
     /// Height `text` needs at our fixed width, measured with the field's own cell
@@ -556,6 +633,11 @@ final class LiveHUD {
     private func targetFrame(height: CGFloat) -> NSRect {
         let pw = dot ? dotSize : compact ? compactSize.width : width
         let ph = dot ? dotSize : compact ? compactSize.height : height
+        if let d = dragged {
+            let x = min(max(d.x - pw / 2, d.screen.minX), d.screen.maxX - pw)
+            let y = min(max(d.pinsTop ? d.y - ph : d.y, d.screen.minY), d.screen.maxY - ph)
+            return NSRect(x: x, y: y, width: pw, height: ph)
+        }
         return placement(width: pw, height: ph) ?? {
             let mouse = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { $0.frame.contains(mouse) }?.visibleFrame
@@ -571,26 +653,23 @@ final class LiveHUD {
         let bg = bgView as? HUDContent
         bg?.layer?.cornerRadius = dot ? dotSize / 2 : compact ? compactSize.height / 2 : 14
         label?.isHidden = compact || dot
-        strip?.isHidden = compact || dot
-        closeButton?.isHidden = compact || dot
+        controls?.isHidden = compact || dot
         capsuleMic?.isHidden = !compact || dot
         if dot { meter?.isHidden = true }
         spinner?.isHidden = !dot
         // Autoresizing is off while folded: shrinking to a 36pt circle would
         // squeeze the caption below zero width, AppKit clamps it, and on the
         // way back it came out wider than its slot — running under the
-        // language column. The full layout is set explicitly instead.
+        // controls. The full layout is set explicitly instead.
         bg?.autoresizesSubviews = !dot
         if !compact && !dot, let bg = bg {
             let b = bg.bounds
             label?.frame = NSRect(x: padX, y: padY, width: width - rightW - padX * 2,
                                   height: max(0, b.height - padY * 2))
-            strip?.frame = NSRect(x: width - rightW, y: 0, width: rightW, height: b.height)
-            strip?.needsLayout = true
-            closeButton?.frame = NSRect(x: width - 26, y: b.height - 26, width: 20, height: 20)
+            controls?.frame = NSRect(x: width - rightW, y: 0, width: HUDControls.width, height: b.height)
+            controls?.needsLayout = true
         }
-        // hitTest compares against this, so it has to track the resize.
-        if let strip = strip { bg?.clickable = compact || dot ? .zero : strip.frame }
+        bg?.interactive = !dot
     }
 
     /// Appear by rising a few points into place while fading in, with the same
@@ -700,14 +779,14 @@ final class LiveHUD {
         })
     }
 
-    /// Capsule → full caption, keeping the anchor. The text, language column and
-    /// close button appear once the shape has settled, not stretched along with it.
+    /// Capsule → full caption, keeping the anchor. The text and controls
+    /// appear once the shape has settled, not stretched along with it.
     private func expand(height: CGFloat) {
         guard compact, !dot, let w = window else { return }
         w.alphaValue = 1          // words can arrive while it is still rising in
         compact = false
         meter?.isHidden = true
-        label?.isHidden = true; strip?.isHidden = true; closeButton?.isHidden = true
+        label?.isHidden = true; controls?.isHidden = true
         capsuleMic?.isHidden = true
         (bgView as? HUDContent)?.layer?.cornerRadius = 14
         expanding = true
@@ -770,13 +849,15 @@ final class LiveHUD {
                 self.refreshBadge()
                 // The field's position can land after the caption appears; slide
                 // beside it as soon as it does.
-                if self.fieldSide == nil, !self.dot, self.window?.isVisible == true,
+                if self.fieldSide == nil, self.dragged == nil, !self.dot, self.window?.isVisible == true,
                    self.placement(width: 1, height: 1) != nil { self.glide() }
             }
             RunLoop.main.add(t, forMode: .common)
             self.badgeTimer = t
             self.pendingText = nil
             self.fieldSide = nil
+            self.dragged = nil
+            self.grab = nil
             self.compact = true
             self.dot = false
             self.dotTimer?.invalidate(); self.dotTimer = nil
@@ -2017,7 +2098,7 @@ func withinReadyWindow() -> Bool {
 /// CoreAudio calls here have hung before, and must never stall the Globe key.
 func maintainMic() {
     stateLock.lock(); let rec = isRecording; stateLock.unlock()
-    if rec { return }
+    if rec || micPermissionPending() { return }
     switchLock.lock()
     if switchingInput { switchLock.unlock(); return }
     switchingInput = true
@@ -2134,7 +2215,41 @@ let stateLock = NSLock()
 var isRecording = false
 var sentBytes = 0
 
+/// macOS ties the microphone permission to the exact build of an ad-hoc signed
+/// app, so every reinstall makes it ask again — and until someone answers,
+/// opening the mic just blocks inside coreaudiod. That was the "freeze" of
+/// 2026-12-21 and the slow first dictation after each deploy. Asking at launch
+/// puts the question up on its own instead of in the middle of a dictation.
+func micPermissionPending() -> Bool {
+    AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+}
+
+func askForMicrophone() {
+    let status = AVCaptureDevice.authorizationStatus(for: .audio)
+    log("microphone permission: \(["not decided yet", "restricted", "denied", "granted"][min(status.rawValue, 3)])")
+    guard status == .notDetermined else { return }
+    AVCaptureDevice.requestAccess(for: .audio) { ok in
+        log("microphone permission: \(ok ? "granted" : "denied") by the user")
+    }
+}
+
 func startRecording() {
+    if micPermissionPending() {
+        // Hand off empty at once: nothing can be recorded, and opening the mic
+        // now would hang until the 8s watchdog killed the process and the
+        // permission question with it.
+        log("hold: skipping — macOS is waiting for the microphone permission")
+        try? "".write(toFile: transcriptPath, atomically: true, encoding: .utf8)
+        FileManager.default.createFile(atPath: readyFlag, contents: Data())
+        LiveHUD.shared.clearError()
+        LiveHUD.shared.show()
+        LiveHUD.shared.showError("macOS is asking for microphone access. Click Allow, then dictate again.")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            stateLock.lock(); let rec = isRecording; stateLock.unlock()
+            if !rec { LiveHUD.shared.hide() }
+        }
+        return
+    }
     // Guard against a double-start: the poll loop and any retry path must not
     // create two sessions / two mic taps.
     stateLock.lock()
@@ -2149,7 +2264,7 @@ func startRecording() {
     // and only a fresh process can help.
     let watch = beginEngineWatch()
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
-        guard engineWatchPending(watch) else { return }
+        guard engineWatchPending(watch), !micPermissionPending() else { return }
         log("AUDIO STUCK: the engine did not start within 8s of the key going down.")
         log("Exiting for a clean recorder. If this repeats, CoreAudio itself is wedged —")
         log("reset it with: sudo launchctl kickstart -k system/com.apple.audio.coreaudiod")
@@ -2506,6 +2621,7 @@ let pollThread = Thread {
     }
 }
 _ = goClick
+askForMicrophone()
 pollThread.qualityOfService = .userInteractive
 pollThread.start()
 
@@ -2516,9 +2632,8 @@ let micThread = Thread {
         maintainMic()
     }
 }
-// High priority on purpose: at .utility, the first open sat inside
-// coreaudiod for 40s+ (2026-12-21) while a hold's open at .userInteractive
-// finished in seconds.
+// (The 40s "freeze" once blamed on .utility here was an unanswered microphone
+// permission prompt — see askForMicrophone.)
 micThread.qualityOfService = .userInteractive
 micThread.start()
 
