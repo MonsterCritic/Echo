@@ -67,7 +67,8 @@ menubar). A chime tells when it hears you and when it is over.
   kept whole on this Mac, in `~/Library/Application Support/Echo/talk/sessions/voice/`.
   A new one starts with the end of the last and short summaries of those before it. Delete
   a file and its `.summary` to forget it.
-- **It can act on the Mac:** open apps and pages, search Google, insert text at the
+- **It can act on the Mac, if you switch that on:** put `on` in
+  `~/Library/Application Support/Echo/mac_control`. Off by default. Then it can open apps and pages, search Google, insert text at the
   cursor, press Return, and open or message your Claude Code chats. The list is fixed
   (`mac_tools.py`): no shell, files or clicking. Return is pressed only if you said to
   send in that same request, and never in a terminal. After a web search, typing and
@@ -79,7 +80,10 @@ menubar). A chime tells when it hears you and when it is over.
   window under the same title looks like one field: turn it off before changing chats.
 
 Needs the [`claude`](https://claude.com/claude-code) command, signed in; it uses that
-account's plan. Without `INWORLD_API_KEY` in `.env`, OpenAI does the listening and the voice.
+account's plan. OpenAI does the listening, in dictation too; put `inworld` in
+`~/Library/Application Support/Echo/recognizer` to use Inworld, which is faster and cheaper but
+makes more mistakes in Russian mixed with English terms. The voice is Inworld's if
+`INWORLD_API_KEY` is in `.env`, otherwise OpenAI's.
 
 **Shift + Globe** with text selected is a voice command on that text.
 

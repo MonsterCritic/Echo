@@ -9,8 +9,9 @@ sentence by sentence while Claude is still writing.
 
 Claude runs through the signed-in `claude` command, on that account's plan. It can
 search the web, read a text copy of this Mac's Claude Code sessions (sessions.py)
-and nothing else on disk, and do the few things on this Mac that mac_tools.py
-offers: open apps and pages, insert text and send it, message Claude Code chats. It remembers
+and nothing else on disk. Only if switched on (MAC_CONTROL) can it also do the few things
+on this Mac that mac_tools.py offers: open apps and pages, insert text and send it,
+message Claude Code chats. It remembers
 earlier spoken conversations (recall.py). In typing mode what is said goes into a text
 field instead (typing_mode.py). The voice is Inworld's, or OpenAI's without an Inworld key (voice.py).
 
@@ -43,6 +44,7 @@ SOCKET     = os.path.join(SUPPORT, "talk.sock")
 LOG_PATH   = os.path.join(SCRIPT_DIR, "rewrite.log")
 MAC_TOOLS  = os.path.join(SCRIPT_DIR, "mac_tools.py")
 TURN_FILE  = os.path.join(SUPPORT, "talk_turn.json")       # what mac_tools.py may do now
+MAC_CONTROL = os.path.join(SUPPORT, "mac_control")         # "on" lets Claude use them; off without it
 PCM_PLAY   = os.path.join(SCRIPT_DIR, "pcm_play")
 
 MODEL        = "sonnet"
@@ -75,20 +77,7 @@ SYSTEM_PROMPT = (
     "so answer it in a word or two. Neither is talking about disconnecting or ending "
     "something else. When in doubt, do not hang up. The conversation also ends by itself "
     "after twenty seconds of silence.\n"
-    "You can act on the user's Mac with the mac tools: open apps and web pages, put a "
-    "Google search on screen, insert text where the cursor is, send it, and list, open or message "
-    "their Claude Code chats. Act only when asked to, at once, without asking for "
-    "confirmation, then say in a few words what you did. Never say something is done "
-    "unless the tool says so; if it was not, say why. 'Find me something' means search "
-    "yourself with WebSearch and tell the answer, and open the best page with open_page if "
-    "they want to see it; 'open Google and type' means google_search. To pass "
-    "something to a Claude chat or project, call claude_chats first and take the most "
-    "recent chat that fits; if several fit equally well, ask which. Say which chat it went to. "
-    "press_send presses Return in the front app, for text that is in its field: use it only "
-    "when the user says to send, as in 'type hello and send it' (type_text, then "
-    "press_send) or just 'send it'. Asked only to write or type, insert the text and leave it "
-    "unsent. After new_claude_chat too, press_send only if they said send. You cannot click, "
-    "find a person or a chat in other apps, buy, delete or change settings: say so plainly.\n"
+    "{mac}"
     "Echo itself has a typing mode, without you: the user clicks into a text field and says "
     "'typing mode', or 'typing mode, and send each time'; then all they say is inserted "
     "there, translated into English, until 'stop typing mode'. Named in Russian, 'режим "
@@ -128,6 +117,37 @@ SYSTEM_PROMPT = (
     "<earlier_conversations>\n{memory}\n</earlier_conversations>\n"
     "Today is {today}."
 )
+
+MAC_ON = (
+    "You can act on the user's Mac with the mac tools: open apps and web pages, put a "
+    "Google search on screen, insert text where the cursor is, send it, and list, open or message "
+    "their Claude Code chats. Act only when asked to, at once, without asking for "
+    "confirmation, then say in a few words what you did. Never say something is done "
+    "unless the tool says so; if it was not, say why. 'Find me something' means search "
+    "yourself with WebSearch and tell the answer, and open the best page with open_page if "
+    "they want to see it; 'open Google and type' means google_search. To pass "
+    "something to a Claude chat or project, call claude_chats first and take the most "
+    "recent chat that fits; if several fit equally well, ask which. Say which chat it went to. "
+    "press_send presses Return in the front app, for text that is in its field: use it only "
+    "when the user says to send, as in 'type hello and send it' (type_text, then "
+    "press_send) or just 'send it'. Asked only to write or type, insert the text and leave it "
+    "unsent. After new_claude_chat too, press_send only if they said send. You cannot click, "
+    "find a person or a chat in other apps, buy, delete or change settings: say so plainly.\n"
+)
+MAC_OFF = (
+    "You cannot do anything on the user's Mac: not open apps or pages, not type, not send, "
+    "not message their Claude Code chats. That is switched off. Asked for it, say so in a "
+    "few words, and never say or imply that you did it.\n"
+)
+
+
+def mac_control() -> bool:
+    try:
+        with open(MAC_CONTROL) as f:
+            return f.read().strip().lower() == "on"
+    except OSError:
+        return False
+
 
 BYE = "[BYE]"                                 # Claude's sign that the user told it to hang up
 
@@ -319,13 +339,15 @@ class Claude:
         # The plan pays, never an API key that happens to be in the environment.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE"))}
         env["PATH"] = os.path.dirname(exe) + ":/usr/bin:/bin:/usr/sbin:/sbin"
+        mac = mac_control()
+        servers = {"mac": {"command": "/usr/bin/python3", "args": [MAC_TOOLS]}} if mac else {}
         self.proc = subprocess.Popen(
             [exe, "-p", "--model", MODEL, "--tools", "WebSearch,Read,Grep,Glob",
-             "--allowedTools", "WebSearch,mcp__mac",
-             "--mcp-config", json.dumps({"mcpServers": {"mac": {
-                 "command": "/usr/bin/python3", "args": [MAC_TOOLS]}}}),
+             "--allowedTools", "WebSearch" + (",mcp__mac" if mac else ""),
+             "--mcp-config", json.dumps({"mcpServers": servers}),
              "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
              "--system-prompt", SYSTEM_PROMPT.format(
+                 mac=MAC_ON if mac else MAC_OFF,
                  today=datetime.now().strftime("%A, %B %d, %Y"), recent=sessions.recent(25),
                  memory=recall.context()),
              "--input-format", "stream-json", "--output-format", "stream-json",

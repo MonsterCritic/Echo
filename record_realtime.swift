@@ -91,7 +91,7 @@ func resolveAPIKey() -> String? {
     return nil
 }
 
-/// Inworld's, mirrored the same way. Without it everything goes to OpenAI.
+/// Inworld's, mirrored the same way. Used for listening only if `recognizer` says so.
 let inworldKey: String? = {
     let path = NSString(string: "~/Library/Application Support/Echo/inworld_key").expandingTildeInPath
     let k = (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1781,14 +1781,19 @@ enum Hesitation {
 }
 
 // ── Realtime WebSocket session ───────────────────────────────────────────────
-/// Inworld does the listening (0.13s to the final text against ~0.5s, at a tenth
-/// of the price). OpenAI is the backup: the sound of an utterance is kept until
+/// OpenAI does the listening: it understands Russian mixed with English terms
+/// better. "inworld" in ~/Library/Application Support/Echo/recognizer switches to
+/// Inworld (0.13s to the final text against ~0.5s, at a tenth of the price), read
+/// anew for each recording. OpenAI is its backup: the sound of an utterance is kept until
 /// its text is in, so if Inworld fails OpenAI hears all of it again, and Inworld
 /// is left alone for the next minutes.
 final class RealtimeSession {
     private static let downLock = NSLock()
     private static var downUntil = Date.distantPast
     private static func inworldUsable() -> Bool {
+        let path = NSString(string: "~/Library/Application Support/Echo/recognizer").expandingTildeInPath
+        guard (try? String(contentsOfFile: path, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "inworld" else { return false }
         downLock.lock(); defer { downLock.unlock() }
         return inworldKey != nil && downUntil < Date()
     }
