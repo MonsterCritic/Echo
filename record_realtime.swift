@@ -26,6 +26,8 @@ import AVFoundation
 import AudioToolbox
 import AppKit
 import Foundation
+import MediaPlayer
+import notify
 
 // ── Anti-App-Nap ──────────────────────────────────────────────────────────────
 let activityToken = ProcessInfo.processInfo.beginActivity(
@@ -88,6 +90,13 @@ func resolveAPIKey() -> String? {
     }
     return nil
 }
+
+/// Inworld's, mirrored the same way. Without it everything goes to OpenAI.
+let inworldKey: String? = {
+    let path = NSString(string: "~/Library/Application Support/Echo/inworld_key").expandingTildeInPath
+    let k = (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (k ?? "").isEmpty ? nil : k
+}()
 
 guard let apiKey = resolveAPIKey() else {
     log("FATAL: no API key — set OPENAI_API_KEY or create \(keyFile)")
@@ -318,8 +327,478 @@ final class HUDControls: NSView {
     }
 }
 
-/// The panel. A press on one of the controls goes to that control; anywhere
-/// else it drags the window. The middle button switches the language anywhere.
+/// Words crossed out in the caption, to be left out of what gets translated.
+///
+/// The caption is not the text that is handed off: a fast draft is replaced by a
+/// better one while speaking, and the final transcript comes after release. So a
+/// cross-out is kept as the caption's words at the time of the click, and found
+/// again in any later version by lining the two texts up word by word.
+///
+/// Words spoken in place of crossed-out ones (Patch) hang on the word they come
+/// after, and move with it in the same way.
+final class WordCuts {
+    /// One word as the caption shows it.
+    struct Piece {
+        var raw: String
+        let gap: String                      // what stands before it
+        let cut: Bool
+        let added: Bool                      // spoken as a replacement
+        let placeholder: Bool                // "…": a replacement not heard yet
+        let owner: WordCuts                  // whose word `index` of `text` this is
+        let index: Int
+        let text: String
+    }
+    private struct Word { let range: Range<String.Index>; let key: String; let raw: String }
+    private let lock = NSLock()
+    private var words: [Word] = []          // the caption when it was last clicked
+    private var cut: [Bool] = []
+    private var patches: [(after: Int, patch: Patch)] = []
+
+    private static func split(_ t: String) -> [Word] {
+        var out: [Word] = [], i = t.startIndex
+        while i < t.endIndex {
+            if t[i].isWhitespace { i = t.index(after: i); continue }
+            var j = i
+            while j < t.endIndex, !t[j].isWhitespace { j = t.index(after: j) }
+            let raw = String(t[i..<j])
+            let key = raw.lowercased().filter { $0.isLetter || $0.isNumber }
+            out.append(Word(range: i..<j, key: key.isEmpty ? raw : key, raw: raw))
+            i = j
+        }
+        return out
+    }
+    static func ranges(_ t: String) -> [Range<String.Index>] { split(t).map { $0.range } }
+
+    /// The same word heard slightly differently: another ending, a typo.
+    private static func alike(_ a: String, _ b: String) -> Bool {
+        let shared = zip(a, b).prefix { $0 == $1 }.count
+        return shared >= 3 || shared * 2 >= max(a.count, b.count)
+    }
+
+    /// Which of `new` are the crossed-out words. Lines the texts up at the least
+    /// cost (edit distance over words); on a tie the earlier place wins, so
+    /// repeating a crossed-out word later does not move the cross-out to it.
+    /// `map` says where each old word is now, if it still is.
+    private static func carry(_ old: [Word], _ cut: [Bool], to new: [Word]) -> (cut: [Bool], map: [Int?]) {
+        var out = [Bool](repeating: false, count: new.count)
+        var map = [Int?](repeating: nil, count: old.count)
+        guard !old.isEmpty else { return (out, map) }
+        var p = 0
+        while p < old.count, p < new.count, old[p].key == new[p].key { out[p] = cut[p]; map[p] = p; p += 1 }
+        let n = old.count - p, m = new.count - p
+        if n == 0 || m == 0 { return (out, map) }
+        func swap(_ i: Int, _ j: Int) -> Int {
+            let a = old[p + i].key, b = new[p + j].key
+            return a == b ? 0 : alike(a, b) ? 2 : 5
+        }
+        let w = m + 1, gap = 3
+        var cost = [Int](repeating: 0, count: (n + 1) * w)
+        for i in 0...n { cost[i * w + m] = (n - i) * gap }
+        for j in 0...m { cost[n * w + j] = (m - j) * gap }
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                cost[i * w + j] = min(cost[(i + 1) * w + j + 1] + swap(i, j),
+                                      cost[(i + 1) * w + j] + gap, cost[i * w + j + 1] + gap)
+            }
+        }
+        var i = 0, j = 0
+        while i < n && j < m {
+            let c = cost[i * w + j]
+            if c == cost[(i + 1) * w + j + 1] + swap(i, j) {
+                out[p + j] = cut[p + i]
+                map[p + i] = p + j
+                i += 1; j += 1
+            } else if c == cost[(i + 1) * w + j] + gap {
+                i += 1
+            } else {
+                // A word the old text did not have. Inside a crossed-out run it
+                // is one of those words heard as two.
+                out[p + j] = p + i > 0 && cut[p + i - 1] && cut[p + i]
+                j += 1
+            }
+        }
+        return (out, map)
+    }
+
+    /// Where a patch belongs now: after its word, or after the nearest earlier
+    /// one that is still there (-1: at the start).
+    private static func moved(_ after: Int, _ map: [Int?]) -> Int {
+        var i = min(after, map.count - 1)
+        while i >= 0 { if let j = map[i] { return j }; i -= 1 }
+        return -1
+    }
+
+    private func rebase(_ text: String) {
+        let now = Self.split(text), c = Self.carry(words, cut, to: now)
+        patches = patches.map { (Self.moved($0.after, c.map), $0.patch) }
+        words = now; cut = c.cut
+    }
+
+    /// `text` as shown: its own words, crossed out or not, and the replacements.
+    func compose(_ text: String) -> [Piece] {
+        lock.lock(); defer { lock.unlock() }
+        let now = Self.split(text), c = Self.carry(words, cut, to: now)
+        var at: [Int: [Patch]] = [:]
+        for (after, patch) in patches { at[Self.moved(after, c.map), default: []].append(patch) }
+        var out: [Piece] = [], end = text.startIndex
+        func place(_ i: Int) {
+            for patch in at[i] ?? [] {
+                var new = patch.cuts.compose(patch.text).map {
+                    Piece(raw: $0.raw, gap: " ", cut: $0.cut, added: true, placeholder: $0.placeholder,
+                          owner: $0.owner, index: $0.index, text: $0.text)
+                }
+                if new.isEmpty {
+                    guard patch.live else { continue }
+                    new = [Piece(raw: "…", gap: " ", cut: false, added: true, placeholder: true,
+                                 owner: patch.cuts, index: 0, text: "")]
+                } else { Self.fit(&new, over: i, now, c.cut) }
+                out += new
+            }
+        }
+        place(-1)
+        for (i, w) in now.enumerated() {
+            out.append(Piece(raw: w.raw, gap: String(text[end..<w.range.lowerBound]), cut: c.cut[i], added: false,
+                             placeholder: false, owner: self, index: i, text: text))
+            end = w.range.upperBound
+            place(i)
+        }
+        return out
+    }
+
+    /// A replacement is transcribed as a sentence of its own: "Wednesday." for
+    /// "tuesday,". Give it the capital and the punctuation of what it replaces.
+    private static func fit(_ new: inout [Piece], over i: Int, _ words: [Word], _ cut: [Bool]) {
+        let marks = ".,!?…;:"
+        guard let first = new.firstIndex(where: { !$0.cut }), let last = new.lastIndex(where: { !$0.cut }) else { return }
+        let replaces = i >= 0 && cut[i]
+        var start = i
+        while replaces, start > 0, cut[start - 1] { start -= 1 }
+        let lower = replaces ? words[start].raw.first { $0.isLetter }?.isLowercase ?? false : i >= 0
+        for i in Set([0, first]) {
+            let raw = new[i].raw
+            if lower, let c = raw.first, c.isUppercase, raw.dropFirst().first?.isUppercase != true {
+                new[i].raw = c.lowercased() + raw.dropFirst()
+            }
+        }
+        for i in Set([last, new.count - 1]) {
+            while let c = new[i].raw.last, marks.contains(c), new[i].raw.count > 1 { new[i].raw.removeLast() }
+        }
+        if replaces { new[last].raw += String(words[i].raw.reversed().prefix { marks.contains($0) }.reversed()) }
+    }
+
+    static func text(_ pieces: [Piece]) -> String {
+        pieces.enumerated().map { ($0.offset == 0 ? "" : $0.element.gap.isEmpty ? " " : $0.element.gap) + $0.element.raw }.joined()
+    }
+
+    /// Hang `patch` on word `index` of `text`.
+    func insert(_ patch: Patch, after index: Int, in text: String) {
+        lock.lock(); defer { lock.unlock() }
+        rebase(text)
+        patches.append((index, patch))
+    }
+
+    /// Until every replacement has its final wording.
+    func waitForPatches(seconds: Double) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline, unfinished() { usleep(20_000) }
+    }
+    private func unfinished() -> Bool {
+        lock.lock(); let all = patches.map { $0.patch }; lock.unlock()
+        return all.contains { $0.live || $0.cuts.unfinished() }
+    }
+
+    func reset() { lock.lock(); words = []; cut = []; patches = []; lock.unlock() }
+
+    /// One flag per word of `text`: is it crossed out?
+    func flags(in text: String) -> [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return Self.carry(words, cut, to: Self.split(text)).cut
+    }
+
+    func set<S: Sequence>(_ range: S, to on: Bool, in text: String) where S.Element == Int {
+        lock.lock(); defer { lock.unlock() }
+        rebase(text)
+        for i in range where cut.indices.contains(i) { cut[i] = on }
+    }
+
+    /// `text` without the crossed-out words and with their replacements. A
+    /// sentence that loses its last word keeps its full stop.
+    func apply(to text: String) -> (text: String, removed: Int) {
+        let all = compose(text).filter { !$0.placeholder }
+        guard all.contains(where: { $0.cut || $0.added }) else { return (text, 0) }
+        var out = ""
+        for (i, w) in all.enumerated() {
+            if w.cut {
+                // A replacement right behind it brings its own punctuation.
+                if let next = all[i...].first(where: { !$0.cut }), next.added { continue }
+                if let stop = w.raw.last, ".?!…".contains(stop), let last = out.last, !".?!…".contains(last) {
+                    if ",;:".contains(last) { out.removeLast() }
+                    out.append(stop)
+                }
+                continue
+            }
+            if !out.isEmpty { out += w.gap.contains { $0.isNewline } ? "\n" : " " }
+            out += w.raw
+        }
+        return (out, all.filter { $0.cut && !$0.added }.count)
+    }
+}
+
+/// One set per hold: a release that is still being transcribed keeps its own
+/// while the next hold starts clean.
+private let cutsLock = NSLock()
+private var currentCuts = WordCuts()
+var wordCuts: WordCuts { cutsLock.lock(); defer { cutsLock.unlock() }; return currentCuts }
+func newWordCuts() { cutsLock.lock(); currentCuts = WordCuts(); cutsLock.unlock() }
+
+/// A dictation that has been released but not inserted yet. Pressing Globe again
+/// before it is takes it back: its text opens the new caption and speech carries
+/// on from there.
+///
+/// dictate.py may be a moment from pasting when that press comes, so exactly one
+/// side has to win. Each release puts down a file; whoever deletes it owns the
+/// text — dictate.py just before it pastes, or the next hold as it starts.
+final class Delivery {
+    let id = String(Int(Date().timeIntervalSince1970 * 1000))
+    let releasedAt = Date()
+    fileprivate(set) var text: String        // a draft until `final`
+    fileprivate(set) var final = false
+    fileprivate(set) var continued = false
+    fileprivate var path: String { "/tmp/rewrite_deliver." + id }
+    init(_ text: String) { self.text = text }
+}
+let deliveryIdPath = "/tmp/rewrite_transcript.id"
+private let deliveryLock = NSLock()
+private var lastDelivery: Delivery?          // the newest release
+private var carried: Delivery?               // what the current hold continues
+
+/// At release. The text is what the caption shows; `finish` replaces it.
+func newDelivery(_ draft: String) -> Delivery {
+    deliveryLock.lock(); defer { deliveryLock.unlock() }
+    let d = Delivery(draft)
+    FileManager.default.createFile(atPath: d.path, contents: nil)
+    lastDelivery = d
+    return d
+}
+
+/// The final text is known. `handOff` writes it out for dictate.py, unless the
+/// next hold has already taken this dictation over. Under the lock, so a hold
+/// starting now cannot have its fresh files overwritten by the previous one's.
+@discardableResult
+func finish(_ d: Delivery, _ text: String, handOff: () -> Void) -> Bool {
+    deliveryLock.lock(); defer { deliveryLock.unlock() }
+    d.text = text
+    d.final = true
+    if d.continued { return false }
+    try? d.id.write(toFile: deliveryIdPath, atomically: true, encoding: .utf8)
+    handOff()
+    return true
+}
+
+/// At key down: take back the last dictation if it has not been inserted.
+func continueLastDelivery() -> Bool {
+    deliveryLock.lock(); defer { deliveryLock.unlock() }
+    carried = nil
+    defer { lastDelivery = nil; try? FileManager.default.removeItem(atPath: deliveryIdPath) }
+    // The limit only matters if dictate.py died without delivering: that text
+    // must not turn up in front of something said much later.
+    guard let d = lastDelivery, unlink(d.path) == 0,
+          -d.releasedAt.timeIntervalSinceNow < 90, !(d.final && d.text.isEmpty) else { return false }
+    d.continued = true
+    carried = d
+    return true
+}
+
+func currentCarried() -> Delivery? { deliveryLock.lock(); defer { deliveryLock.unlock() }; return carried }
+/// Cleared or cancelled: the earlier words go too.
+func dropCarried() { deliveryLock.lock(); carried = nil; deliveryLock.unlock() }
+
+func carriedText(_ d: Delivery?) -> String {
+    deliveryLock.lock(); defer { deliveryLock.unlock() }
+    return d?.text ?? ""
+}
+/// The previous release can still be waiting for its last words when a quick
+/// continuation is itself released.
+func waitUntilFinal(_ d: Delivery?, seconds: Double) {
+    guard let d = d else { return }
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        deliveryLock.lock(); let done = d.final; deliveryLock.unlock()
+        if done { return }
+        usleep(20_000)
+    }
+}
+func joined(_ a: String, _ b: String) -> String {
+    let a = a.trimmingCharacters(in: .whitespacesAndNewlines), b = b.trimmingCharacters(in: .whitespacesAndNewlines)
+    return a.isEmpty ? b : b.isEmpty ? a : a + " " + b
+}
+
+/// The caption's text. Click a word to cross it out, drag across several, click
+/// again to bring one back. It lays its own text out, so the word under the
+/// pointer is exactly the word drawn there.
+final class HUDCaption: NSView {
+    private let storage = NSTextStorage()
+    private let lm = NSLayoutManager()
+    private let box = NSTextContainer(size: NSSize(width: 100, height: 100_000))
+    private let font = NSFont.systemFont(ofSize: 16, weight: .medium)
+
+    var textWidth: CGFloat = 100 { didSet { box.size.width = textWidth } }
+    var textColor: NSColor = .labelColor { didSet { restyle() } }
+    var stringValue: String { storage.string }
+
+    private var full = ""                    // the whole caption; the display may drop its start
+    private var words: [NSRange] = []        // in the display; length 0 when scrolled away
+    private var cut: [Bool] = []
+    var added: [Bool] = []                   // set before `show`: words spoken as replacements
+    private var hover: Int? { didSet { if hover != oldValue { needsDisplay = true } } }
+    private var press: (from: Int, to: Int, on: Bool)?
+    var pressing: Bool { press != nil }
+    /// The drag is over: `range` of `text` was crossed out, or brought back.
+    var onCut: ((ClosedRange<Int>, Bool, String) -> Void)?
+    /// The mouse went down to cross words out, and came up again.
+    var onHold: (() -> Void)?
+    var onLetGo: (() -> Void)?
+    private var holding = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        storage.addLayoutManager(lm)
+        lm.addTextContainer(box)
+        box.lineFragmentPadding = 2
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override var allowsVibrancy: Bool { textColor == .labelColor }
+
+    func height(of text: String) -> CGFloat {
+        let s = NSTextStorage(string: text, attributes: [.font: font]), l = NSLayoutManager()
+        let c = NSTextContainer(size: NSSize(width: textWidth, height: 100_000))
+        c.lineFragmentPadding = 2
+        s.addLayoutManager(l); l.addTextContainer(c)
+        l.ensureLayout(for: c)
+        return ceil(l.usedRect(for: c).height)
+    }
+
+    /// Plain text whose words cannot be clicked: an error, or nothing.
+    func show(message: String) {
+        full = ""; words = []; cut = []; added = []; press = nil; hover = nil
+        storage.setAttributedString(NSAttributedString(string: message))
+        restyle()
+    }
+
+    /// `display` is `text`, or "…" and the end of it when it does not all fit.
+    func show(_ text: String, display: String, cut flags: [Bool]) {
+        full = text
+        cut = flags
+        let len = (display as NSString).length
+        let shift = display == text ? 0 : (text as NSString).length - (len - 1) - 1
+        words = WordCuts.ranges(text).map {
+            let r = NSRange($0, in: text)
+            let from = max(r.location - shift, shift == 0 ? 0 : 1), to = NSMaxRange(r) - shift
+            return to > from ? NSRange(location: from, length: to - from) : NSRange(location: 0, length: 0)
+        }
+        if let h = hover, h >= words.count { hover = nil }
+        storage.setAttributedString(NSAttributedString(string: display))
+        restyle()
+    }
+
+    private func isCut(_ i: Int) -> Bool {
+        if let p = press, (min(p.from, p.to)...max(p.from, p.to)).contains(i) { return p.on }
+        return cut.indices.contains(i) && cut[i]
+    }
+
+    private func restyle() {
+        storage.beginEditing()
+        storage.setAttributes([.font: font, .foregroundColor: textColor],
+                              range: NSRange(location: 0, length: storage.length))
+        for (i, r) in words.enumerated() where r.length > 0 && !isCut(i) && added.indices.contains(i) && added[i] {
+            storage.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: r)
+        }
+        for (i, r) in words.enumerated() where r.length > 0 && isCut(i) {
+            // The spaces between neighbors too, so a run reads as one line.
+            var r = r
+            if i + 1 < words.count, isCut(i + 1) { r.length = words[i + 1].location - r.location }
+            storage.addAttributes([.foregroundColor: NSColor.secondaryLabelColor,
+                                   .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                                   .strikethroughColor: NSColor.labelColor], range: r)
+        }
+        storage.endEditing()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let glyphs = lm.glyphRange(for: box)
+        if press == nil, let h = hover, words.indices.contains(h), words[h].length > 0 {
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            lm.enumerateEnclosingRects(forGlyphRange: lm.glyphRange(forCharacterRange: words[h], actualCharacterRange: nil),
+                                       withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: box) { r, _ in
+                NSBezierPath(roundedRect: r.insetBy(dx: -2, dy: 0), xRadius: 4, yRadius: 4).fill()
+            }
+        }
+        lm.drawGlyphs(forGlyphRange: glyphs, at: .zero)
+    }
+
+    /// The word at a point in this view. `nearest` also takes the closest word on
+    /// the line, for a drag that runs past the end of it.
+    func word(at p: NSPoint, nearest: Bool = false) -> Int? {
+        guard storage.length > 0, words.contains(where: { $0.length > 0 }) else { return nil }
+        let g = lm.glyphIndex(for: p, in: box)
+        let c = lm.characterIndexForGlyph(at: g)
+        if !nearest {
+            // A little slack around the line, none past its last word.
+            let used = lm.lineFragmentUsedRect(forGlyphAt: g, effectiveRange: nil)
+            guard used.insetBy(dx: -3, dy: 0).contains(p) else { return nil }
+        }
+        // A space belongs to the word before it, so there are no dead gaps.
+        return words.lastIndex { $0.length > 0 && $0.location <= c } ?? words.firstIndex { $0.length > 0 }
+    }
+
+    /// Only the words themselves take the mouse; around them the window drags.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, let sv = superview else { return nil }
+        let p = convert(point, from: sv)
+        return bounds.contains(p) && word(at: p) != nil ? self : nil
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseMoved(with e: NSEvent) { hover = word(at: convert(e.locationInWindow, from: nil)) }
+    override func mouseEntered(with e: NSEvent) { mouseMoved(with: e) }
+    override func mouseExited(with e: NSEvent) { hover = nil }
+    /// Globe came up with the mouse still down: what was selected counts.
+    override func viewDidHide() { super.viewDidHide(); hover = nil; finishPress(); letGo() }
+
+    override func mouseDown(with e: NSEvent) {
+        guard let i = word(at: convert(e.locationInWindow, from: nil)) else { return }
+        press = (i, i, !(cut.indices.contains(i) && cut[i]))
+        restyle()
+        if press?.on == true { holding = true; onHold?() }
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard press != nil, let i = word(at: convert(e.locationInWindow, from: nil), nearest: true) else { return }
+        press?.to = i
+        restyle()
+    }
+    override func mouseUp(with e: NSEvent) { finishPress(); letGo() }
+    private func letGo() {
+        if holding { holding = false; onLetGo?() }
+    }
+    /// Also called when speech begins during the press: the selection is settled.
+    func finishPress() {
+        guard let p = press else { return }
+        press = nil
+        onCut?(min(p.from, p.to)...max(p.from, p.to), p.on, full)
+    }
+}
+
+/// The panel. A press on a control or a word goes to it; anywhere else it drags
+/// the window. The middle button switches the language anywhere.
 final class HUDContent: NSVisualEffectView {
     enum Drag { case began, moved, ended }
     var interactive = true                   // off while folded into the circle
@@ -332,7 +811,7 @@ final class HUDContent: NSVisualEffectView {
         guard interactive, let hit = super.hitTest(point) else { return nil }
         if let t = NSApp.currentEvent?.type,
            [.otherMouseDown, .otherMouseUp].contains(t) { return self }
-        return hit is HUDControl ? hit : self
+        return hit is HUDControl || hit is HUDCaption ? hit : self
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onDrag?(.began, NSEvent.mouseLocation) }
@@ -385,7 +864,7 @@ final class LiveHUD {
     static let shared = LiveHUD()
 
     private var window: NSWindow?
-    private var label: NSTextField?
+    private var label: HUDCaption?
     private var bgView: NSVisualEffectView?
     private let width: CGFloat = 800
     // The panel grows with the text instead of reserving a fixed block of screen.
@@ -481,24 +960,29 @@ final class LiveHUD {
         bg.layer?.masksToBounds = true
         bg.autoresizingMask = [.width, .height]
 
-        let tf = NSTextField(frame: NSRect(x: padX, y: padY,
+        let tf = HUDCaption(frame: NSRect(x: padX, y: padY,
                                           width: width - rightW - padX * 2,
                                           height: minHeight - padY * 2))
-        tf.isEditable = false
-        tf.isSelectable = false
-        tf.isBordered = false
-        tf.drawsBackground = false
-        tf.font = .systemFont(ofSize: 16, weight: .medium)
-        tf.textColor = .labelColor
-        tf.lineBreakMode = .byWordWrapping
-        tf.usesSingleLineMode = false
-        tf.cell?.wraps = true
-        tf.cell?.isScrollable = false
-        tf.maximumNumberOfLines = 0        // grow instead of truncating
-        tf.stringValue = ""
+        tf.textWidth = width - rightW - padX * 2
+        tf.onHold = { replacer.press() }
+        tf.onLetGo = { replacer.release() }
+        tf.onCut = { [weak self] range, on, _ in
+            guard let shown = self?.shown, shown.indices.contains(range.upperBound) else { return }
+            // Words can belong to the dictation or to a replacement in it.
+            var left = shown[range].filter { !$0.placeholder }
+            while let p = left.first {
+                p.owner.set(left.filter { $0.owner === p.owner }.map { $0.index }, to: on, in: p.text)
+                left.removeAll { $0.owner === p.owner }
+            }
+            self?.lastCut = shown[range.upperBound]
+            log("caption: \(range.count) word(s) \(on ? "crossed out" : "brought back")")
+            // Whatever arrived during the press, or the same text restyled.
+            guard let self = self else { return }
+            if self.pendingText == nil { self.pendingText = self.shownText }
+            self.flush()
+        }
         let m = LevelMeter(frame: .zero)
         m.isHidden = true
-        tf.alignment = .left
         tf.autoresizingMask = [.width, .height]
 
         // Which language this will be pasted in and which microphone is live are
@@ -552,6 +1036,9 @@ final class LiveHUD {
 
     /// Discard what has been transcribed so far, without stopping the recording.
     func clearTranscript() {
+        replacer.end()
+        wordCuts.reset()
+        dropCarried()
         session?.clearSoFar()
         previewSession?.clearSoFar()
     }
@@ -634,19 +1121,8 @@ final class LiveHUD {
         }
     }
 
-    /// Height `text` needs at our fixed width, measured with the field's own cell
-    /// (which accounts for its internal insets, unlike NSString.boundingRect).
-    private func heightFor(_ text: String) -> CGFloat {
-        guard let cell = label?.cell as? NSTextFieldCell else { return 0 }
-        let saved = cell.stringValue
-        cell.stringValue = text
-        // The full-size text width, not the label's current frame: mid-stretch,
-        // or while compact, that frame is narrower than the text will have.
-        let bounds = NSRect(x: 0, y: 0, width: width - rightW - padX * 2, height: 100_000)
-        let needed = cell.cellSize(forBounds: bounds).height
-        cell.stringValue = saved
-        return ceil(needed)
-    }
+    /// Height `text` needs at the full text width, whatever the shape is now.
+    private func heightFor(_ text: String) -> CGFloat { label?.height(of: text) ?? 0 }
 
     /// Beside the field being dictated into when its position is known — below
     /// it, or above if there is no room below — so the caption never covers what
@@ -876,7 +1352,7 @@ final class LiveHUD {
     func show() {
         DispatchQueue.main.async {
             if self.window == nil { self.build() }
-            self.label?.stringValue = ""
+            self.label?.show(message: "")
             self.meter?.reset()
             self.refreshBadge()
             // Poll while visible: the language can change mid-hold and there is no
@@ -933,6 +1409,7 @@ final class LiveHUD {
         placeMeter(listening: true)
         applyError()                      // it may have arrived before the caption
         riseIn()
+        if pendingText != nil && !flushQueued { flush() }
     }
 
     /// Latest text awaiting display, and whether a flush is already queued.
@@ -953,6 +1430,21 @@ final class LiveHUD {
         }
     }
 
+    /// What the caption shows now, and the plain text it was made from.
+    private var shown: [WordCuts.Piece] = []
+    private var shownText = ""
+    private var lastCut: WordCuts.Piece?
+
+    /// Speech began while words were held: it goes in after them.
+    func insert(_ patch: Patch) {
+        DispatchQueue.main.async {
+            self.label?.finishPress()
+            guard let p = self.lastCut else { return }
+            p.owner.insert(patch, after: p.index, in: p.text)
+            refreshCaption()
+        }
+    }
+
     /// Main thread only. Sets the visible text, then grows the panel to fit it —
     /// resizing only when the height actually changed, and never with a
     /// synchronous redraw. Past maxHeight the front is trimmed instead, which
@@ -960,10 +1452,16 @@ final class LiveHUD {
     private func flush() {
         flushQueued = false
         guard let raw = pendingText, let label = label else { return }
+        // Not on screen yet (text carried over is there before the window is):
+        // stretching now would do it in the wrong place. `appear` flushes.
+        if compact, !dot, window?.isVisible != true { return }
+        if label.pressing { return }      // words must not move while being selected; onCut flushes
         pendingText = nil
         if errorText != nil || dot { return }
 
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        shownText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        shown = wordCuts.compose(shownText)
+        let t = WordCuts.text(shown)
         var display = t
 
         let fits = maxHeight - padY * 2
@@ -980,7 +1478,8 @@ final class LiveHUD {
             display = lo >= chars.count ? String(chars.suffix(40))
                                         : "…" + String(chars[lo...])
         }
-        label.stringValue = display
+        label.added = shown.map { $0.added }
+        label.show(t, display: display, cut: shown.map { $0.cut })
 
         let h = min(max(heightFor(display) + padY * 2, minHeight), maxHeight)
         if compact && !t.isEmpty {
@@ -1018,7 +1517,7 @@ final class LiveHUD {
         guard let msg = errorText, let label = label, !dot else { return }
         meter?.isHidden = true
         label.textColor = .systemRed
-        label.stringValue = msg
+        label.show(message: msg)
         let h = min(max(heightFor(msg) + padY * 2, minHeight), maxHeight)
         currentHeight = h
         if compact { expand(height: h) } else { reposition(height: h) }
@@ -1082,7 +1581,33 @@ func transcribeDelay() -> String {
 }
 
 // ── Realtime WebSocket session ───────────────────────────────────────────────
+/// Inworld does the listening (0.13s to the final text against ~0.5s, at a tenth
+/// of the price). OpenAI is the backup: the sound of an utterance is kept until
+/// its text is in, so if Inworld fails OpenAI hears all of it again, and Inworld
+/// is left alone for the next minutes.
 final class RealtimeSession {
+    private static let downLock = NSLock()
+    private static var downUntil = Date.distantPast
+    private static func inworldUsable() -> Bool {
+        downLock.lock(); defer { downLock.unlock() }
+        return inworldKey != nil && downUntil < Date()
+    }
+    private(set) var onInworld: Bool
+    /// Inworld failed during this session and OpenAI is redoing it.
+    private(set) var fellBack = false
+    private let key: String
+    private var closed = false
+    private var kept: [Data] = []            // the utterance so far, for the backup
+    private var rescue = ""                  // what Inworld had when it failed
+    private var owed = false                 // the backup still has to be told to finish
+    private var ownCommit = false            // …and that one is counted already
+    private var partial = ""                 // Inworld's text for the turn being spoken
+    private var breaks: [Int] = []           // words after which the caption breaks a line
+    private var turnBytes = 0                // sent since Inworld last closed a turn
+    private var maybeForced = false
+    /// Inworld closes a turn by itself after 30s of sound.
+    private static let forcedTurn = (27.5 * 48000)...(31.0 * 48000)
+
     // gpt-live-transcribe streams transcript deltas AS SPEECH ARRIVES, which is
     // what makes the live HUD actually live. gpt-4o-transcribe only emits text
     // once an utterance has been committed, so nothing appeared until you
@@ -1134,7 +1659,7 @@ final class RealtimeSession {
                       + "веб-интерфейсы: инпут, кнопка, дропдаун, домен, "
                       + "воркспейс, мобильная версия, иконка в меню."
 
-    private let ws: URLSessionWebSocketTask
+    private var ws: URLSessionWebSocketTask
     private let lock = NSLock()
     private var configured = false
     private var pending: [Data] = []       // audio captured before session.updated
@@ -1200,15 +1725,38 @@ final class RealtimeSession {
     init(key: String, preview: Bool = false) {
         isPreview = preview
         delay = preview ? "minimal" : transcribeDelay()
-        let url = URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!
-        var req = URLRequest(url: url)
+        self.key = key
+        onInworld = !preview && Self.inworldUsable()
+        ws = onInworld ? Self.inworldSocket() : Self.openAISocket(key)
+    }
+
+    private static func openAISocket(_ key: String) -> URLSessionWebSocketTask {
+        var req = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        ws = URLSession(configuration: .default).webSocketTask(with: req)
+        return URLSession(configuration: .default).webSocketTask(with: req)
+    }
+    private static func inworldSocket() -> URLSessionWebSocketTask {
+        var req = URLRequest(url: URL(string: "wss://api.inworld.ai/stt/v1/transcribe:streamBidirectional")!)
+        req.setValue("Basic \(inworldKey ?? "")", forHTTPHeaderField: "Authorization")
+        return URLSession(configuration: .default).webSocketTask(with: req)
     }
 
     func start() {
         ws.resume()
         receive()
+        if onInworld {
+            lock.lock(); configured = true; lock.unlock()      // it takes sound straight after this
+            sendJSON(["transcribeConfig": [
+                "modelId": "inworld/inworld-stt-1.5", "language": "ru",
+                "audioEncoding": "LINEAR16", "sampleRateHertz": 24000, "numberOfChannels": 1,
+                "prompts": inworldVocabulary(),
+                // No turns of its own: commit() says when the speaker is done.
+                "inworldSttV1Config": ["vadThreshold": 0],
+            ] as [String: Any]])
+        } else { configureOpenAI() }
+    }
+
+    private func configureOpenAI() {
         // Configure the transcription session (GA format, validated by probe).
         sendJSON([
             "type": "session.update",
@@ -1250,17 +1798,134 @@ final class RealtimeSession {
         let ready = configured
         if !ready { pending.append(pcm) }
         bytesSinceCommit += pcm.count
+        turnBytes += pcm.count
+        let inworld = onInworld
+        if inworld { kept.append(pcm) }
         lock.unlock()
-        if ready {
+        if inworld {
+            sendJSON(["audioChunk": ["content": pcm.base64EncodedString()]])
+        } else if ready {
             sendJSON(["type": "input_audio_buffer.append", "audio": pcm.base64EncodedString()])
         }
     }
 
     func commit() {
-        lock.lock(); bytesSinceCommit = 0; lock.unlock()
+        lock.lock()
+        let empty = bytesSinceCommit == 0
+        bytesSinceCommit = 0
+        if onInworld {
+            if empty { commitRejected = true; lock.unlock(); return }
+            committedCount += 1
+            let mine = committedCount
+            lock.unlock()
+            sendJSON(["endTurn": [String: Any]()])
+            // It answers in 0.1-0.2s, with an empty text when there were no words.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock(); let late = self.onInworld && self.completedCount < mine; self.lock.unlock()
+                if late { self.fallBack("no text 0.9s after the end") }
+            }
+            return
+        }
+        // Being redone by OpenAI and not connected yet: told once the sound is in.
+        if fellBack && !configured { owed = true; ownCommit = true; committedCount += 1; lock.unlock(); return }
+        lock.unlock()
         sendJSON(["type": "input_audio_buffer.commit"])
     }
-    func close()  { ws.cancel(with: .normalClosure, reason: nil) }
+    func close() {
+        lock.lock(); closed = true; kept = []; let w = ws; lock.unlock()
+        w.cancel(with: .normalClosure, reason: nil)
+    }
+
+    /// Let OpenAI hear everything again, from the start of the utterance.
+    private func fallBack(_ why: String) {
+        lock.lock()
+        guard onInworld, !closed else { lock.unlock(); return }
+        let old = ws
+        rescue = inworldText()
+        onInworld = false; fellBack = true; configured = false
+        pending = kept; kept = []
+        transcript = ""; deltaText = ""; partial = ""; breaks = []; lastDeltaAt = nil
+        // Pieces cleared by the user are not in `kept`; one asked for still counts.
+        owed = committedCount > completedCount && committedCount > discardThrough
+        ownCommit = owed
+        committedCount = owed ? 1 : 0; completedCount = 0; discardThrough = 0
+        ws = Self.openAISocket(key)
+        let new = ws
+        lock.unlock()
+        old.cancel(with: .goingAway, reason: nil)
+        Self.downLock.lock(); Self.downUntil = Date().addingTimeInterval(5 * 60); Self.downLock.unlock()
+        log("Inworld: \(why) — OpenAI takes over")
+        new.resume()
+        receive()
+        configureOpenAI()
+    }
+
+    /// Everything Inworld has heard. Call with the lock held.
+    private func inworldText() -> String {
+        [transcript, partial].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// Names it writes wrongly every time. "Эко" only as a capitalized word of its
+    /// own: that is how it writes a name, unlike "эко-упаковка".
+    private static func knownNames(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\bCloud Code\\b", with: "Claude Code", options: [.regularExpression, .caseInsensitive])
+         .replacingOccurrences(of: "(?<=[\\p{L},] )Эко(?![\\w-])", with: "Echo", options: .regularExpression)
+    }
+
+    private func handleInworld(_ obj: [String: Any]) {
+        if let e = obj["error"] as? [String: Any] {
+            fallBack(String("\(e["message"] ?? e)".prefix(160)))
+            return
+        }
+        guard let t = (obj["result"] as? [String: Any])?["transcription"] as? [String: Any],
+              let raw = t["transcript"] as? String else { return }
+        // It writes a silence as " ... ".
+        let text = Self.knownNames(raw.replacingOccurrences(of: " ... ", with: " "))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        guard onInworld else { lock.unlock(); return }
+        let cleared = completedCount < discardThrough
+        if t["isFinal"] as? Bool != true {
+            if !cleared { partial = text }
+        } else {
+            if !cleared, !text.isEmpty { transcript += transcript.isEmpty ? text : " " + text }
+            partial = ""
+            if completedCount < committedCount {
+                // Let go right at 30s? Then this may be the turn it closed by
+                // itself, with the last words still to come.
+                if !maybeForced, Self.forcedTurn.contains(Double(turnBytes)) {
+                    maybeForced = true
+                    let mine = committedCount
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self = self else { return }
+                        self.lock.lock()
+                        if self.onInworld, self.maybeForced { self.maybeForced = false; self.completedCount = max(self.completedCount, mine) }
+                        self.lock.unlock()
+                    }
+                } else { maybeForced = false; completedCount += 1 }
+            }
+            turnBytes = 0
+        }
+        let words = inworldText().split(separator: " ")
+        let before = deltaText.split(whereSeparator: { $0.isWhitespace }).count
+        let first = lastDeltaAt == nil && !words.isEmpty
+        if words.count > before {
+            if let last = lastDeltaAt, before > 0, -last.timeIntervalSinceNow >= Self.pauseBreakSeconds { breaks.append(before) }
+            lastDeltaAt = Date()
+        }
+        var shown = ""
+        for (i, w) in words.enumerated() { shown += (i == 0 ? "" : breaks.contains(i) ? "\n" : " ") + w }
+        deltaText = shown
+        lastActivity = Date()
+        let counts = "\(completedCount)/\(committedCount)"
+        lock.unlock()
+        if first { log("caption: first text \(Int(-recordingStartedAt.timeIntervalSinceNow * 1000))ms after press (Inworld)") }
+        if t["isFinal"] as? Bool == true {
+            log("utterance transcribed \(counts) (\(text.count) chars, Inworld)" + (cleared ? " — discarded, cleared by the user" : ""))
+        }
+        refreshCaption()
+    }
     func idleSeconds() -> TimeInterval { -lastActivity.timeIntervalSinceNow }
 
     /// The text to hand off: the server's completed transcription, or the
@@ -1279,6 +1944,18 @@ final class RealtimeSession {
         transcript = ""
         deltaText = ""
         lastDeltaAt = nil
+        partial = ""; breaks = []; rescue = ""
+        if onInworld {
+            kept = []
+            let cut = bytesSinceCommit > 0
+            lock.unlock()
+            if cut { commit() }
+            lock.lock(); discardThrough = committedCount; lock.unlock()
+            log("caption: cleared by the user — keeping the recording running")
+            refreshCaption()
+            return
+        }
+        if fellBack && !configured { pending = []; bytesSinceCommit = 0 }
         // Everything already committed is now unwanted, including the utterances
         // whose transcriptions have not come back yet.
         discardThrough = committedCount
@@ -1297,8 +1974,10 @@ final class RealtimeSession {
 
     func finalText() -> String {
         lock.lock(); defer { lock.unlock() }
+        if onInworld { return inworldText() }
         let t = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty { return t }
+        if !rescue.isEmpty { log("the backup had no text in time — using what Inworld heard"); return rescue }
         let d = deltaText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !d.isEmpty { log("no completed transcript — falling back to delta text") }
         return d
@@ -1309,7 +1988,7 @@ final class RealtimeSession {
     func textsNow() -> (completed: String, delta: String) {
         lock.lock(); defer { lock.unlock() }
         return (transcript.trimmingCharacters(in: .whitespacesAndNewlines),
-                deltaText.trimmingCharacters(in: .whitespacesAndNewlines))
+                (deltaText.count < rescue.count ? rescue : deltaText).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     /// True once every committed utterance has come back transcribed.
@@ -1336,19 +2015,32 @@ final class RealtimeSession {
             sendJSON(["type": "input_audio_buffer.append", "audio": chunk.base64EncodedString()])
         }
         if !buffered.isEmpty { log("flushed \(buffered.count) buffered chunks") }
+        lock.lock(); let finish = owed; owed = false; lock.unlock()
+        if finish { sendJSON(["type": "input_audio_buffer.commit"]) }
     }
 
     private func receive() {
-        ws.receive { [weak self] result in
+        lock.lock(); let from = ws; lock.unlock()
+        from.receive { [weak self] result in
             guard let self = self else { return }
+            self.lock.lock(); let (current, inworld, over) = (self.ws === from, self.onInworld, self.closed); self.lock.unlock()
+            guard current else { return }        // Inworld's, after OpenAI took over
             switch result {
             case .failure(let e):
+                if inworld {
+                    if !over { self.fallBack("\(e.localizedDescription)") }
+                    return
+                }
                 log("recv error\(self.isPreview ? " (preview)" : ""): \(e)")
                 // A dead preview must not leave the caption empty: hand the
                 // caption back to the main session, which still streams deltas.
-                if self.isPreview { captionFromPreview = false }
+                if self === previewSession { captionFromPreview = false }
             case .success(let msg):
-                if case .string(let s) = msg { self.handle(s) }
+                switch msg {
+                case .string(let s): self.handle(s)
+                case .data(let d): self.handle(String(decoding: d, as: UTF8.self))
+                @unknown default: break
+                }
                 self.receive()
             }
         }
@@ -1356,14 +2048,16 @@ final class RealtimeSession {
 
     private func handle(_ s: String) {
         guard let data = s.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = obj["type"] as? String else { return }
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        lock.lock(); let inworld = onInworld; lock.unlock()
+        if inworld { handleInworld(obj); return }
+        guard let type = obj["type"] as? String else { return }
         switch type {
         case "session.updated":
             flushPending()
         case "input_audio_buffer.committed":
             lock.lock()
-            committedCount += 1
+            if ownCommit { ownCommit = false } else { committedCount += 1 }
             let n = committedCount
             if discardNextCommit, let id = obj["item_id"] as? String {
                 discardedItems.insert(id)
@@ -1413,6 +2107,8 @@ final class RealtimeSession {
             if let last = lastDeltaAt { gap = -last.timeIntervalSinceNow }
             let isBreak = lastDeltaAt != nil && gap >= Self.pauseBreakSeconds
                           && !deltaText.isEmpty
+                          // The full stop of the sentence before the pause.
+                          && !(d.first { $0 != " " }.map { ".,!?…;:".contains($0) } ?? false)
             if isBreak {
                 // Blank line for a new thought; drop the delta's leading space so
                 // the new paragraph isn't indented.
@@ -1501,12 +2197,22 @@ func accountErrorMessage(_ raw: String) -> String? {
 // Russian because the rest of the prompt is — a switch of language inside the
 // prompt is itself a cue the model follows.
 func vocabularyHint() -> String {
+    let words = vocabularyWords()
+    return words.isEmpty ? "" : " Названия: " + words.joined(separator: ", ") + "."
+}
+/// For Inworld, which refuses the whole request over a character it doesn't allow.
+func inworldVocabulary() -> [String] {
+    let extra = CharacterSet(charactersIn: " .,'():!?;-")
+    return Array((["Claude Code", "Echo"] + vocabularyWords()).map { w in
+        String(String.UnicodeScalarView(w.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || extra.contains($0) }))
+    }.filter { !$0.isEmpty }.prefix(100))
+}
+func vocabularyWords() -> [String] {
     let path = NSString(string: "~/Library/Application Support/Echo/vocabulary.json")
                .expandingTildeInPath
     guard let data = FileManager.default.contents(atPath: path),
-          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return "" }
-    let words = list.compactMap { $0["word"] as? String }.filter { !$0.isEmpty }
-    return words.isEmpty ? "" : " Названия: " + words.joined(separator: ", ") + "."
+          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+    return list.compactMap { $0["word"] as? String }.filter { !$0.isEmpty }
 }
 
 // ── Input device pinning ─────────────────────────────────────────────────────
@@ -1910,8 +2616,8 @@ final class MicCapture {
     private var pending: [Float] = []
     private let chunkFrames: Int
 
-    init(tap: @escaping AVAudioNodeTapBlock) throws {
-        guard let dev = defaultInputDeviceID() else { throw Failure.noFormat }
+    init(tap: @escaping AVAudioNodeTapBlock, on chosen: AudioDeviceID? = nil) throws {
+        guard let dev = chosen ?? defaultInputDeviceID() else { throw Failure.noFormat }
         device = dev
         self.tap = tap
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
@@ -2043,6 +2749,81 @@ func openMic(why: String) -> MicCapture? {
     return nil
 }
 
+// ── The headphones' own microphone ───────────────────────────────────────────
+/// The input belonging to the Bluetooth headphones the sound goes to. The two
+/// are separate devices whose ids differ only in the ending (":input"/":output").
+func headphoneMicrophone() -> AudioDeviceID? {
+    func ids(_ sel: AudioObjectPropertySelector) -> [AudioDeviceID] {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        var n = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &n) == noErr, n > 0 else { return [] }
+        var v = [AudioDeviceID](repeating: 0, count: Int(n) / MemoryLayout<AudioDeviceID>.size)
+        return AudioObjectGetPropertyData(sys, &a, 0, nil, &n, &v) == noErr ? v : []
+    }
+    func stem(_ id: AudioDeviceID) -> String? {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID, mScope: kAudioObjectPropertyScopeGlobal,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var v: CFString = "" as CFString, n = UInt32(MemoryLayout<CFString?>.size)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &n, &v) == noErr, let c = (v as String).lastIndex(of: ":") else { return nil }
+        return String((v as String)[..<c])
+    }
+    func hasInput(_ id: AudioDeviceID) -> Bool {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
+                                           mElement: kAudioObjectPropertyElementMain)
+        var n = UInt32(0)
+        return AudioObjectGetPropertyDataSize(id, &a, 0, nil, &n) == noErr && n > 0
+    }
+    guard let out = ids(kAudioHardwarePropertyDefaultOutputDevice).first, isBluetooth(out), let want = stem(out) else { return nil }
+    return ids(kAudioHardwarePropertyDevices).first { hasInput($0) && stem($0) == want }
+}
+
+/// Moves a conversation that a headphone press started to their microphone. The
+/// Mac's own setting is left alone, so everything else keeps its microphone.
+///
+/// Bluetooth takes a second or so to switch to a call, so the other microphone
+/// goes on until this one delivers; if it never does, that one stays.
+func moveToHeadphoneMicrophone(_ dev: AudioDeviceID) -> Bool {
+    for _ in 0..<150 {                       // the maintenance thread may be opening the other one
+        switchLock.lock()
+        if !switchingInput { switchingInput = true; switchLock.unlock(); break }
+        switchLock.unlock()
+        usleep(20_000)
+    }
+    defer { switchLock.lock(); switchingInput = false; switchLock.unlock() }
+    guard Conversation.shared.isActive else { return false }
+    let began = Date()
+    let first = DispatchSemaphore(value: 0)
+    var delivering = false
+    let m: MicCapture
+    do {
+        m = try MicCapture(tap: { b, w in
+            if !delivering {
+                // Silence at first: the link isn't up yet.
+                guard let d = b.floatChannelData, (0..<Int(b.frameLength)).contains(where: { d[0][$0] != 0 }) else { return }
+                delivering = true
+                first.signal()
+            }
+            micRouter(b, w)
+        }, on: dev)
+    } catch {
+        log("headphone microphone: would not open — \(error)")
+        return false
+    }
+    guard first.wait(timeout: .now() + 4) == .success, Conversation.shared.isActive else {
+        m.stop()
+        log("headphone microphone: no sound from it — staying with the other one")
+        return false
+    }
+    Conversation.shared.setOwnMicrophone(dev)            // before the maintenance thread looks again
+    if !Conversation.shared.isActive { Conversation.shared.setOwnMicrophone(nil) }
+    let old = mic
+    mic = m
+    old?.stop()
+    log("headphone microphone: \(deviceName(dev) ?? "?"), \(Int(m.format.sampleRate))Hz, \(Int(-began.timeIntervalSinceNow * 1000))ms to start")
+    return true
+}
+
 // ── Always-on microphone ─────────────────────────────────────────────────────
 // The Studio Display mic needs ~0.44s to power up from cold, and everything
 // said in that time was lost. With this on (the default; menubar toggle), the
@@ -2134,7 +2915,9 @@ func withinReadyWindow() -> Bool {
 /// Once a second, between holds: open, close or reopen the always-on mic to
 /// match the setting and the current default input. On its own thread — the
 /// CoreAudio calls here have hung before, and must never stall the Globe key.
+var micStaysUntil = Date.distantPast
 func maintainMic() {
+    if Date() < micStaysUntil && !Conversation.shared.isActive { return }
     stateLock.lock(); let rec = isRecording; stateLock.unlock()
     if rec || micPermissionPending() { return }
     switchLock.lock()
@@ -2143,9 +2926,10 @@ func maintainMic() {
     switchLock.unlock()
     defer { switchLock.lock(); switchingInput = false; switchLock.unlock() }
 
-    let def = defaultInputDeviceID()
+    let def = Conversation.shared.ownMicrophone ?? defaultInputDeviceID()
     var reason: String?
-    if !alwaysOnWanted() { reason = "turned off" }
+    if Conversation.shared.isActive && def != nil { reason = nil }     // in use, whatever the setting
+    else if !alwaysOnWanted() { reason = "turned off" }
     else if !withinReadyWindow() { reason = "standby — no Globe press for \(alwaysOnSetting()) min" }
     else if def == nil { reason = "no input device" }
     else if isBluetooth(def!) { reason = "the input is Bluetooth (\(deviceName(def!) ?? "?"))" }
@@ -2161,6 +2945,11 @@ func maintainMic() {
         m.stop(); mic = nil
     }
     guard Date() >= alwaysOnRetryAfter else { return }
+    // The headphones went away or stopped delivering: back to the usual one.
+    if Conversation.shared.ownMicrophone != nil {
+        Conversation.shared.setOwnMicrophone(nil)
+        log("headphone microphone: lost — back to the usual one")
+    }
     if let m = openMic(why: "always-on") {
         mic = m
         log("always-on mic open: \(deviceName(m.device) ?? "?")")
@@ -2191,18 +2980,141 @@ var captionFromPreview = false
 /// word count: the two streams transcribe the same audio, so the main session's
 /// Nth word is close enough to the preview's for this purpose, and a miss only
 /// shows for the moment until the main session overtakes it.
-func refreshCaption() {
+func refreshCaption() { LiveHUD.shared.update(captionText()) }
+
+/// Everything this dictation holds: what it continues, then what is being said.
+func captionText() -> String {
     let main = session?.textsNow().delta ?? ""
-    guard captionFromPreview, let pv = previewSession else {
-        LiveHUD.shared.update(main)
-        return
-    }
-    let fast = pv.textsNow().delta
-    if main.isEmpty { LiveHUD.shared.update(fast); return }
+    let said = captionFromPreview ? ahead(main, previewSession?.textsNow().delta ?? "") : main
+    return joined(carriedText(currentCarried()), said)
+}
+/// The accurate words so far, then the fast ones beyond them.
+func ahead(_ main: String, _ fast: String) -> String {
+    if main.isEmpty { return fast }
     let covered = main.split(whereSeparator: { $0.isWhitespace }).count
     let tail = fast.split(whereSeparator: { $0.isWhitespace }).dropFirst(covered)
-    LiveHUD.shared.update(tail.isEmpty ? main : main + " " + tail.joined(separator: " "))
+    return tail.isEmpty ? main : main + " " + tail.joined(separator: " ")
 }
+
+// ── Saying words again ───────────────────────────────────────────────────────
+
+/// What was said while crossed-out words were held with the mouse. It has its own
+/// sessions, so nothing of it reaches the end of the dictation.
+final class Patch {
+    let cuts = WordCuts()                    // its own words can be crossed out too
+    private let main: RealtimeSession, fast: RealtimeSession?   // Inworld needs no fast one
+    private let lock = NSLock()
+    private var final: String?
+
+    init(key: String) {
+        main = RealtimeSession(key: key)
+        fast = main.onInworld ? nil : RealtimeSession(key: key, preview: true)
+        main.start(); fast?.start()
+    }
+    func hear(_ pcm: Data) { main.sendAudio(pcm); fast?.sendAudio(pcm) }
+    var live: Bool { lock.lock(); defer { lock.unlock() }; return final == nil }
+    var text: String {
+        lock.lock(); let f = final; lock.unlock()
+        return f ?? ahead(main.textsNow().delta, fast?.textsNow().delta ?? "")
+    }
+    func finish() {
+        main.commit(); fast?.commit()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let began = Date()
+            while -began.timeIntervalSinceNow < (self.main.fellBack ? 5 : 2) {
+                let c = self.main.segmentCounts()
+                if self.main.sawRejectedCommit() || (c.committed > 0 && c.completed >= c.committed) { break }
+                usleep(20_000)
+            }
+            let exact = self.main.finalText().trimmingCharacters(in: .whitespacesAndNewlines)
+            let heard = exact.isEmpty ? self.text : exact
+            self.lock.lock(); self.final = heard; self.lock.unlock()
+            self.main.close(); self.fast?.close()
+            log("caption: replacement — \(heard.count) chars")
+            refreshCaption()
+        }
+    }
+}
+
+/// Decides, while the mouse holds crossed-out words, whether what the microphone
+/// hears replaces them. A click, a silent drag, or a sentence that simply went on
+/// during the click all leave the dictation as it was.
+final class Replacer {
+    private enum Phase { case idle, tail, holding, talking, last }
+    private let lock = NSLock()
+    private var phase = Phase.idle
+    private var room = SpeechDetector()      // only for the level of the room
+    private var loud = false
+    private var quiet = 0, spoken = 0
+    private var since = Date()
+    private var kept: [Data] = []            // heard during the press, not yet placed
+    private var patch: Patch?
+    private var key = ""
+
+    func reset(key: String) {
+        lock.lock(); self.key = key; phase = .idle; kept = []; patch = nil; room = SpeechDetector(); loud = false; lock.unlock()
+    }
+    func press() {
+        lock.lock(); defer { lock.unlock() }
+        guard phase == .idle else { return }
+        since = Date(); kept = []; spoken = 0; quiet = 0
+        // Still finishing a word? That one belongs to the dictation.
+        phase = loud ? .tail : .holding
+    }
+    /// Returns whether the audio was taken, or false if it is the dictation's.
+    func take(_ pcm: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let db = SpeechDetector.loudness(pcm)
+        _ = room.feed(db)
+        loud = db > (room.floor ?? -60) + 8
+        switch phase {
+        case .idle: return false
+        case .tail:
+            quiet = loud ? 0 : quiet + 1
+            if quiet >= 2 { phase = .holding }
+            return false
+        case .holding:
+            kept.append(pcm)
+            spoken = loud ? spoken + 1 : max(0, spoken - 1)
+            if spoken >= 2, -since.timeIntervalSinceNow >= 0.4 {
+                let p = Patch(key: key)
+                kept.suffix(12).forEach(p.hear)
+                kept = []
+                patch = p
+                phase = .talking
+                LiveHUD.shared.insert(p)
+                log("caption: saying the selected words again")
+            }
+            return true
+        case .talking:
+            patch?.hear(pcm)
+            return true
+        case .last:                          // the chunk the mouse came up in
+            patch?.hear(pcm)
+            close()
+            return true
+        }
+    }
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        switch phase {
+        case .talking: phase = .last
+        case .holding, .tail: giveBack(); phase = .idle
+        case .idle, .last: break
+        }
+    }
+    /// The hold is over, whatever the mouse is doing.
+    func end() {
+        lock.lock(); defer { lock.unlock() }
+        if phase == .talking || phase == .last { close() } else { giveBack(); phase = .idle }
+    }
+    private func giveBack() {
+        for c in kept { session?.sendAudio(c); previewSession?.sendAudio(c) }
+        kept = []
+    }
+    private func close() { patch?.finish(); patch = nil; phase = .idle }
+}
+let replacer = Replacer()
 
 /// The caption's ×: abandon this dictation entirely.
 ///
@@ -2216,8 +3128,10 @@ func cancelDictation() {
     stateLock.unlock()
 
     if keepMicOpen() { detachHold() } else { mic?.stop(); mic = nil; detachHold() }
+    replacer.end()
     session?.close(); session = nil
     closePreview()
+    dropCarried()
     meterPeak = 0
     LiveHUD.shared.hide()
     try? FileManager.default.removeItem(atPath: provisionalPath)
@@ -2309,6 +3223,9 @@ func startRecording() {
         exit(1)
     }
 
+    // Before the files below are removed: this is what stops the previous
+    // release from writing them again.
+    if continueLastDelivery() { log("hold: continuing the previous dictation — it was not inserted yet") }
     try? FileManager.default.removeItem(atPath: readyFlag)
     try? FileManager.default.removeItem(atPath: transcriptPath)
     try? FileManager.default.removeItem(atPath: provisionalPath)
@@ -2325,6 +3242,8 @@ func startRecording() {
         log("hold: start flag seen \(Int(pressedAt.timeIntervalSince(m) * 1000))ms after the key went down")
     }
     LiveHUD.shared.clearError()
+    newWordCuts()
+    replacer.reset(key: apiKey)
     try? FileManager.default.removeItem(atPath: apiErrorPath)
     recordingStartedAt = pressedAt
     lastGlobePress = pressedAt
@@ -2332,10 +3251,15 @@ func startRecording() {
     let s = RealtimeSession(key: apiKey)
     s.start()
     session = s
-    let pv = RealtimeSession(key: apiKey, preview: true)
-    pv.start()
-    previewSession = pv
-    captionFromPreview = true
+    if s.onInworld {                 // its text is both quick and final: one session does
+        previewSession = nil
+        captionFromPreview = false
+    } else {
+        let pv = RealtimeSession(key: apiKey, preview: true)
+        pv.start()
+        previewSession = pv
+        captionFromPreview = true
+    }
 
     // Don't read the input format until the device pin has settled — doing so
     // mid-pin picked up a stale format and the tap then produced no audio at all.
@@ -2398,6 +3322,7 @@ func startRecording() {
                 stateLock.lock(); let live = isRecording; stateLock.unlock()
                 if live {
                     LiveHUD.shared.show()
+                    if currentCarried() != nil { refreshCaption() }
                 } else {
                     log("caption: suppressed — Globe was tapped, not held")
                 }
@@ -2415,8 +3340,10 @@ func startRecording() {
         let lvl = micLevel(pcm)
         meterPeak = max(meterPeak, lvl)
         LiveHUD.shared.level(lvl)
-        session?.sendAudio(pcm)
-        previewSession?.sendAudio(pcm)
+        if !replacer.take(pcm) {
+            session?.sendAudio(pcm)
+            previewSession?.sendAudio(pcm)
+        }
         stateLock.lock(); sentBytes += pcm.count; stateLock.unlock()
     }
     micTapBlock = tapBlock
@@ -2496,18 +3423,30 @@ func stopRecording() {
     log("stopped — streamed \(bytes) bytes of PCM"
         + String(format: "  (meter peak %.2f)", Double(meterPeak)))
     meterPeak = 0
+    replacer.end()
     guard let s = session else { return }
     // Committing an empty buffer is an API error; skip it and hand off empty.
     // A Globe TAP is AI Rewrite, not dictation. With the always-on mic a tap
     // still carries ~0.4s from before the press, which can hold the end of
     // whatever was being said — never transcribe and paste that.
-    let wasTap = heldFor < hudMinHoldSeconds
+    let wasTap = heldFor < hudMinHoldSeconds || holdBecameTalk
     if bytes < 4800 || wasTap {          // < 100ms at 24kHz/16-bit, or a tap
-        log(wasTap ? "Globe was tapped, not held — discarding the audio"
+        log(holdBecameTalk ? "Globe + C — this hold starts a conversation" : wasTap ? "Globe was tapped, not held — discarding the audio"
                    : "too little audio (\(bytes) bytes) — skipping commit")
-        LiveHUD.shared.hide()
-        try? "".write(toFile: transcriptPath, atomically: true, encoding: .utf8)
-        FileManager.default.createFile(atPath: readyFlag, contents: Data())
+        // Nothing new was said, but this press took back a dictation that was
+        // about to be inserted. Send that on its way again.
+        let carry = currentCarried()
+        waitUntilFinal(carry, seconds: handoffCapSeconds)
+        let kept = wordCuts.apply(to: carriedText(carry)).text
+        if kept.isEmpty { LiveHUD.shared.hide() } else {
+            log("handing the previous dictation on unchanged")
+            LiveHUD.shared.collapse()
+        }
+        dropCarried()
+        finish(newDelivery(kept), kept) {
+            try? kept.write(toFile: transcriptPath, atomically: true, encoding: .utf8)
+            FileManager.default.createFile(atPath: readyFlag, contents: Data())
+        }
         s.close(); session = nil; closePreview()
 
         // Nothing at all, from a hold long enough that there should have been
@@ -2531,6 +3470,7 @@ func stopRecording() {
     }
     deadCaptures = 0
     LiveHUD.shared.collapse()
+    let committedBefore = s.segmentCounts().committed
     s.commit()
     // The preview commits too, so its last words reach the caption while the main
     // session finishes; it is closed with the handoff.
@@ -2540,8 +3480,9 @@ func stopRecording() {
     // off. The previous heuristic ("transcript stopped growing and went quiet")
     // bailed ~150ms after release whenever the user had paused, silently losing
     // the tail of the dictation. Now we wait on the actual segment count.
-    let committedBefore = s.segmentCounts().committed
     let pv = previewSession
+    let cuts = wordCuts, carry = currentCarried()
+    let delivery = newDelivery(cuts.apply(to: captionText()).text)
     DispatchQueue.global().async {
         let began = Date()
 
@@ -2551,7 +3492,7 @@ func stopRecording() {
         let deltaAtRelease = s.textsNow().delta
         let early = deltaAtRelease.trimmingCharacters(in: .whitespacesAndNewlines)
         if !early.isEmpty {
-            try? early.write(toFile: provisionalPath, atomically: true, encoding: .utf8)
+            try? cuts.apply(to: joined(carriedText(carry), early)).text.write(toFile: provisionalPath, atomically: true, encoding: .utf8)
         }
 
         // Wait for the trailing commit to register, rather than sleeping a flat
@@ -2577,18 +3518,28 @@ func stopRecording() {
         // A fixed delay after release would need to be ~1s every time to be safe.
         // The server's completion is exact: it takes as long as this dictation
         // needs and no longer.
-        let deadline = Date().addingTimeInterval(handoffCapSeconds)
+        let waiting = Date()
         var stopReason = "cap"
-        while Date() < deadline {
-            if s.allSegmentsTranscribed(), s.idleSeconds() > 0.15 { stopReason = "server"; break }
+        while -waiting.timeIntervalSinceNow < (s.fellBack ? 4.5 : handoffCapSeconds) {
+            if s.allSegmentsTranscribed(), s.onInworld || s.idleSeconds() > 0.15 { stopReason = "server"; break }
             usleep(25_000)
         }
 
         let (c, d) = s.segmentCounts()
         if d < c { log("WARNING: timed out with \(d)/\(c) segments transcribed") }
         let text = s.finalText()
-        try? text.write(toFile: transcriptPath, atomically: true, encoding: .utf8)
-        FileManager.default.createFile(atPath: readyFlag, contents: Data())
+        waitUntilFinal(carry, seconds: handoffCapSeconds)
+        cuts.waitForPatches(seconds: s.fellBack ? 5 : 2)
+        let kept = cuts.apply(to: joined(carriedText(carry), text))
+        if kept.removed > 0 { log("handoff: left out \(kept.removed) crossed-out word(s)") }
+        let handed = finish(delivery, kept.text) {
+            try? kept.text.write(toFile: transcriptPath, atomically: true, encoding: .utf8)
+            FileManager.default.createFile(atPath: readyFlag, contents: Data())
+        }
+        if !handed {
+            log("taken over by the next hold — not handed off")
+            refreshCaption()              // the final wording, in its caption
+        }
 
         // How much of the text only existed after release. If the caption at
         // release routinely already matches the final text, translation could
@@ -2643,10 +3594,988 @@ if CommandLine.arguments.contains("--list-inputs") {
 // deadlocked in a different way, hence its own queue here.
 DispatchQueue.global(qos: .userInitiated).async { pinInputDevice() }
 
+// ── Conversation with Claude (Globe + C) ─────────────────────────────────────
+// Globe + C, let go, and talk. Each time the speaker pauses, what they said goes
+// to Claude and the answer is spoken; then it listens again, until Globe is
+// pressed. A bubble shows the whole time which of those it is doing.
+//
+// Transcription is billed by the minute of audio sent, so silence is never sent:
+// speech is detected here, on this Mac, and a session exists only while someone
+// is talking. Nothing is sent while Claude thinks or speaks either, which also
+// keeps its voice out of the microphone. Twenty quiet seconds end the mode.
+//
+// Claude and the voice live in talk.py's background process, started by
+// dictate.py when it sees the same Globe + C, and reached through a socket.
+
+/// Finds speech by loudness over the room's own noise, in 100ms chunks. The
+/// threshold follows the room, because this Mac's quiet speech and another's
+/// fan noise can be equally loud.
+struct SpeechDetector {
+    enum Event { case began, ended }
+    static let pauseChunks = 6               // 0.6s of quiet ends a turn; talking on resumes it
+    static let longestChunks = 900           // 90s: steady noise taken for speech
+    private(set) var floor: Double?
+    private(set) var speaking = false
+    private var recent: [Bool] = []
+    private var quiet = 0, length = 0
+    /// How loud the speaker is: the fifth loudest chunk, of this utterance and
+    /// of the last one that had words. A room that never gets near its own floor
+    /// again (a fan, a street) is still well below the voice.
+    private(set) var voice: Double?
+    private var top: [Double] = [], last: [Double] = []
+    private var level: Double? { top.count == 5 ? top[4] : nil }
+    /// The utterance had words, so its level is the speaker's.
+    /// It sinks slowly: a short word is mostly its own quiet end, and a level
+    /// taken from that would let every rustle through.
+    mutating func wasSpeech() { if let l = level { voice = max(l, (voice ?? -99) - 3) } }
+    /// During an answer: only someone talking as loudly as before, for a moment.
+    /// Headphone microphones pick up breath, handling and a trace of the answer.
+    var strict = false
+    /// What is heard now is the room, not speech.
+    mutating func thisIsTheRoom() {
+        if !last.isEmpty { floor = min(max(last.sorted()[last.count / 2], -80), -30) }
+        rearm()
+    }
+    var summary: String {
+        String(format: "%.1fs, voice %.0f, room %.0f, end %.0f dB", Double(length) / 10, level ?? -99, floor ?? -99,
+               last.isEmpty ? -99 : last.sorted()[last.count / 2])
+    }
+
+    static func loudness(_ pcm: Data) -> Double {
+        let n = pcm.count / 2
+        guard n > 0 else { return -120 }
+        var sum = 0.0
+        pcm.withUnsafeBytes { raw in
+            for v in raw.bindMemory(to: Int16.self) { let f = Double(v) / 32768; sum += f * f }
+        }
+        return max(20 * log10(max(sqrt(sum / Double(n)), 1e-6)), -120)
+    }
+
+    mutating func feed(_ db: Double) -> Event? {
+        // Exact silence is a device warming up, not the room.
+        if db <= -110 && !speaking { return nil }
+        guard let f = floor else { floor = max(min(db, -45), -80); return nil }
+        // Down fast, up slowly (slower still during speech): the level between
+        // words, not of them.
+        last.append(db)
+        if last.count > 8 { last.removeFirst() }
+        floor = max(db < f ? f + (db - f) * 0.3 : f + min(db - f, speaking ? 0.03 : 0.15), -80)
+        if !speaking {
+            recent.append(db > max(f + 10, (voice ?? -99) - (strict ? 10 : 18)))
+            if recent.count > 3 { recent.removeFirst() }
+            guard recent.filter({ $0 }).count >= (strict ? 3 : 2) else { return nil }
+            speaking = true; quiet = 0; length = 0; recent = []; top = []
+            return .began
+        }
+        length += 1
+        top = Array((top + [db]).sorted(by: >).prefix(5))
+        quiet = db < max(f + 7, (level ?? -99) - 14) ? quiet + 1 : 0
+        guard quiet >= Self.pauseChunks || length >= Self.longestChunks else { return nil }
+        speaking = false
+        return .ended
+    }
+
+    /// Listening again after an answer; the room is still the same.
+    mutating func rearm() { speaking = false; recent = []; quiet = 0; length = 0 }
+}
+
+/// The bubble: always on screen while the mode is on.
+final class TalkBubble {
+    static let shared = TalkBubble()
+    enum Mode { case listening, thinking, searching, speaking, failed }
+
+    private final class Orb: NSView {
+        var color = NSColor.systemRed { didSet { needsDisplay = true } }
+        var level: CGFloat = 0 { didSet { needsDisplay = true } }
+        override func draw(_ r: NSRect) {
+            let c = NSPoint(x: bounds.midX, y: bounds.midY)
+            func disc(_ radius: CGFloat, _ alpha: CGFloat) {
+                color.withAlphaComponent(alpha).setFill()
+                NSBezierPath(ovalIn: NSRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2)).fill()
+            }
+            disc(13 + 9 * level, 0.28)
+            disc(11, 1)
+        }
+    }
+
+    private var panel: NSPanel?
+    private let orb = Orb(frame: NSRect(x: 12, y: 12, width: 48, height: 48))
+    private let title = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private let clock = NSTextField(labelWithString: "")
+    private let size = NSSize(width: 380, height: 72)
+    private var timer: Timer?
+    private var since = Date()
+    private var mode = Mode.listening
+    private var target: CGFloat = 0
+
+    private func build() {
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .statusBar
+        p.isMovableByWindowBackground = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        bg.material = .hudWindow; bg.blendingMode = .behindWindow; bg.state = .active
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = size.height / 2
+        bg.layer?.masksToBounds = true
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.frame = NSRect(x: 70, y: 37, width: 190, height: 20)
+        detail.font = .systemFont(ofSize: 12)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingHead      // the newest words stay visible
+        detail.frame = NSRect(x: 70, y: 17, width: 250, height: 16)
+        clock.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        clock.textColor = .secondaryLabelColor
+        clock.alignment = .right
+        clock.frame = NSRect(x: 262, y: 39, width: 58, height: 16)
+        let close = HUDIconButton(HUDIcon.cross, tip: "End the conversation")
+        close.frame = NSRect(x: size.width - 48, y: 22, width: 28, height: 28)
+        close.onClick = { _ in Conversation.shared.end(why: "closed from the bubble") }
+        [orb, title, detail, clock, close].forEach(bg.addSubview)
+        p.contentView = bg
+        panel = p
+    }
+
+    func show() {
+        DispatchQueue.main.async {
+            if self.panel == nil { self.build() }
+            guard let p = self.panel else { return }
+            let mouse = NSEvent.mouseLocation
+            let s = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            p.setFrame(NSRect(x: s.midX - self.size.width / 2, y: s.minY + 90,
+                              width: self.size.width, height: self.size.height), display: false)
+            self.since = Date()
+            self.clock.stringValue = "0:00"
+            self.timer?.invalidate()
+            let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)
+            self.timer = t
+            p.orderFrontRegardless()
+        }
+    }
+
+    private func tick() {
+        let s = Int(-since.timeIntervalSinceNow)
+        let c = String(format: "%d:%02d", s / 60, s % 60)
+        if clock.stringValue != c { clock.stringValue = c }
+        // Listening follows the voice over a slow pulse, so it never looks idle.
+        let pulse = CGFloat(0.25 + 0.2 * sin(-since.timeIntervalSinceNow * (mode == .listening ? 3 : 6)))
+        let goal = mode == .listening ? max(target, pulse) : pulse
+        orb.level += (goal - orb.level) * 0.35
+    }
+
+    func set(_ m: Mode, _ text: String) {
+        DispatchQueue.main.async {
+            self.mode = m
+            self.target = 0
+            switch m {
+            case .listening: self.title.stringValue = "Listening"; self.orb.color = .systemRed
+            case .thinking:  self.title.stringValue = "Thinking"; self.orb.color = .systemOrange
+            case .searching: self.title.stringValue = "Searching"; self.orb.color = .systemOrange
+            case .speaking:  self.title.stringValue = "Claude is speaking"; self.orb.color = .systemBlue
+            case .failed:    self.title.stringValue = "Conversation ended"; self.orb.color = .systemGray
+            }
+            self.detail.stringValue = text
+        }
+    }
+    func words(_ text: String) {
+        DispatchQueue.main.async { if self.mode == .listening, !text.isEmpty { self.detail.stringValue = text } }
+    }
+    func level(_ l: CGFloat) { DispatchQueue.main.async { self.target = l } }
+    func hide() {
+        DispatchQueue.main.async {
+            self.timer?.invalidate(); self.timer = nil
+            self.panel?.orderOut(nil)
+        }
+    }
+}
+
+/// Whether answers are heard in headphones, so that the microphone doesn't hear
+/// them. Bluetooth counts: a speaker of that kind is told apart by the words.
+func headphonesInUse() -> Bool {
+    func value(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> UInt32? {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var v: UInt32 = 0, n = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &n, &v) == noErr ? v : nil
+    }
+    guard let out = value(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
+                          kAudioObjectPropertyScopeGlobal) else { return false }
+    let kind = value(out, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
+    if kind == kAudioDeviceTransportTypeBluetooth || kind == kAudioDeviceTransportTypeBluetoothLE { return true }
+    return value(out, kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput) == 0x6864706E   // "hdpn"
+}
+
+/// The two sounds of a conversation: up when it starts to hear you, down when it
+/// is over. Made here, low enough in pitch to survive the narrow sound Bluetooth
+/// headphones have while their microphone is on.
+enum Chime {
+    static let seconds = 0.75
+    static let start = make([523.25, 783.99])
+    static let end = make([783.99, 523.25])
+
+    static func play(_ data: Data) {
+        DispatchQueue.main.async {
+            guard let s = NSSound(data: data) else { return }
+            playing = s                                  // kept, or it stops at once
+            s.play()
+        }
+    }
+    private static var playing: NSSound?
+
+    static func make(_ notes: [Double]) -> Data {
+        let rate = 48000.0, lead = 0.12, step = 0.17     // silence first: the output may be waking up
+        var pcm = Data()
+        for i in 0..<Int(rate * seconds) {
+            var v = 0.0
+            for (k, f) in notes.enumerated() {
+                let t = Double(i) / rate - lead - Double(k) * step
+                guard t >= 0 else { continue }
+                let shape = min(t / 0.008, 1) * exp(-t * (k == notes.count - 1 ? 8 : 13))
+                v += shape * (sin(2 * .pi * f * t) + 0.25 * sin(4 * .pi * f * t) + 0.1 * sin(6 * .pi * f * t))
+            }
+            let left = seconds - Double(i) / rate
+            var x = Int16(max(-1, min(1, v * 0.42 * min(left / 0.05, 1))) * 32767).littleEndian
+            withUnsafeBytes(of: &x) { pcm.append(contentsOf: $0) }
+        }
+        var wav = Data()
+        func u32(_ n: Int) { var x = UInt32(n).littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        func u16(_ n: Int) { var x = UInt16(n).littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        wav += "RIFF".utf8; u32(36 + pcm.count); wav += "WAVEfmt ".utf8; u32(16); u16(1); u16(1)
+        u32(Int(rate)); u32(Int(rate) * 2); u16(2); u16(16); wav += "data".utf8; u32(pcm.count)
+        return wav + pcm
+    }
+}
+
+/// Silences the other apps during a conversation, so that only the answers are
+/// heard. A process tap does it: nothing is recorded, their sound just doesn't
+/// reach the output. It goes with this process, so a crash can't leave them mute.
+///
+/// It names the processes that use sound at the start. The player of the answers
+/// starts later and so is never among them; neither is an app opened meanwhile.
+final class OtherSound {
+    static let shared = OtherSound()
+    private let q = DispatchQueue(label: "echo.othersound")
+    private var tap = AudioObjectID(kAudioObjectUnknown)
+
+    private static func users() -> [AudioObjectID] {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        var n = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &n) == noErr, n > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(n) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(sys, &a, 0, nil, &n, &ids) == noErr else { return [] }
+        return ids.filter { id in
+            var p = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID, mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+            var pid = pid_t(0), size = UInt32(MemoryLayout<pid_t>.size)
+            return AudioObjectGetPropertyData(id, &p, 0, nil, &size, &pid) == noErr && pid != getpid()
+        }
+    }
+    func mute() {
+        q.async {
+            guard self.tap == kAudioObjectUnknown else { return }
+            let others = Self.users()
+            guard !others.isEmpty else { return }
+            let d = CATapDescription(stereoMixdownOfProcesses: others)
+            d.name = "Echo conversation"
+            d.isPrivate = true
+            d.muteBehavior = .muted
+            var id = AudioObjectID(kAudioObjectUnknown)
+            let st = AudioHardwareCreateProcessTap(d, &id)
+            if st == noErr { self.tap = id }
+            log("conversation: other sound " + (st == noErr ? "muted (\(others.count) processes)" : "could not be muted (\(st))"))
+        }
+    }
+    /// After the closing chime, unless another conversation has begun by then.
+    func restore() {
+        q.asyncAfter(deadline: .now() + Chime.seconds) {
+            guard self.tap != kAudioObjectUnknown, !Conversation.shared.isActive else { return }
+            let st = AudioHardwareDestroyProcessTap(self.tap)
+            self.tap = AudioObjectID(kAudioObjectUnknown)
+            log("conversation: other sound is back" + (st == noErr ? "" : " (\(st))"))
+        }
+    }
+}
+
+let talkFlagPath = "/tmp/rewrite_talk"                   // Globe + C, from the listener
+let conversationPath = "/tmp/rewrite_conversation"       // exists while the mode is on
+let conversationEndPath = "/tmp/rewrite_conversation_end" // Globe was pressed during it
+
+final class Conversation {
+    static let shared = Conversation()
+    static let quietLimit: TimeInterval = 20
+    static let hint = "Press Globe to end"
+    private var typing = ""                  // shown while what is said goes into a text field
+
+    /// Thinking still hears: talking on before the answer starts adds to the
+    /// question. Searching does not, as "let me look" may still be sounding.
+    private enum State { case off, listening, hearing, thinking, searching, speaking }
+
+    /// Someone began to talk during an answer. It pauses at once, and stops only
+    /// if real words come of it; for a cough or an "uh-huh" it goes on.
+    private struct Interruption {
+        var from: State                      // what it goes back to
+        var done = false                     // the answer ended in the meantime
+    }
+    private var interruption: Interruption?
+    private var saying = ""                  // the answer so far, in case the microphone hears it
+    private var lastWords = "", wordsAt = Date()     // of this utterance
+    private var asked = false                // the question at hand has gone to Claude
+    private var canInterrupt = false
+    private var deafUntil = Date.distantPast
+    private var interrupted = false          // the question being spoken cut an answer short
+    private let q = DispatchQueue(label: "echo.conversation")
+    private var state = State.off
+    private var turn = 0                     // bumped by an end, to orphan what is in flight
+    private var parts: [String?] = []        // one question, in the pieces pauses cut it into
+    private var question = 0                 // bumped when `parts` starts over
+    private var ending = false               // Globe came mid-sentence: answer that, then stop
+    private var detector = SpeechDetector()
+    private var before: [Data] = []          // the last moments before speech was noticed
+    private var speech: RealtimeSession?
+    private var key = ""
+    private var lastSpeech = Date(), lastChunk = Date()
+    private var sentSeconds = 0.0            // of speech, for the cost
+    private var uttered = 0.0                // …in this utterance
+    private var backupSeconds = 0.0          // of it, through OpenAI
+
+    private let flagLock = NSLock()
+    private var on = false
+    var isActive: Bool { flagLock.lock(); defer { flagLock.unlock() }; return on }
+    private var own: AudioDeviceID?
+    /// The headphones' microphone, in a conversation that uses it.
+    var ownMicrophone: AudioDeviceID? { flagLock.lock(); defer { flagLock.unlock() }; return own }
+    func setOwnMicrophone(_ d: AudioDeviceID?) { flagLock.lock(); own = d; flagLock.unlock() }
+    private func setActive(_ v: Bool) {
+        flagLock.lock(); on = v; flagLock.unlock()
+        if v { FileManager.default.createFile(atPath: conversationPath, contents: nil) }
+        else { unlink(conversationPath) }
+        unlink(conversationEndPath)
+        HeadphoneButton.shared.conversationChanged()
+    }
+
+    /// Started with the headphone button: heard through the headphones too.
+    func beginOnHeadphones(key: String) {
+        guard !isActive else { return }
+        begin(key: key, chime: false)
+        if let dev = headphoneMicrophone(), moveToHeadphoneMicrophone(dev) {
+            // Another room, as far as its loudness goes.
+            q.async { if self.state == .listening { self.detector = SpeechDetector(); self.before = [] } }
+        }
+        guard isActive else { return }
+        q.async { self.lastSpeech = Date() }
+        Chime.play(Chime.start)                      // now it hears you
+    }
+
+    func begin(key: String, chime: Bool = true) {
+        guard !isActive else { return }
+        self.key = key
+        setActive(true)
+        // It ends itself when idle, and the headphone button doesn't start it.
+        FileManager.default.createFile(atPath: "/tmp/rewrite_talk_start", contents: nil)
+        OtherSound.shared.mute()
+        q.async {
+            self.turn += 1
+            self.ending = false
+            self.typing = ""
+            self.detector = SpeechDetector()
+            self.before = []
+            self.sentSeconds = 0; self.backupSeconds = 0
+            self.uttered = 0
+            self.lastSpeech = Date(); self.lastChunk = Date()
+            self.parts = []; self.question += 1
+            self.interruption = nil; self.interrupted = false
+            self.canInterrupt = headphonesInUse()
+            // Through a loudspeaker, the microphone would take the chime for a voice.
+            self.deafUntil = chime && !self.canInterrupt ? Date() + Chime.seconds : .distantPast
+            self.state = .listening
+            TalkBubble.shared.show()
+            TalkBubble.shared.set(.listening, Self.hint)
+            log("conversation: on")
+            if chime { Chime.play(Chime.start) }
+        }
+        converter = nil
+        _ = attachHold { buffer, _ in
+            if converter == nil || !converter!.inputFormat.isEqual(buffer.format) {
+                converter = AVAudioConverter(from: buffer.format, to: targetFormat)
+            }
+            guard let pcm = convertToPCM16(buffer), !pcm.isEmpty else { return }
+            self.q.async { self.hear(pcm) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { maintainMic() }   // opens it if it is closed
+    }
+
+    private func hear(_ pcm: Data) {
+        lastChunk = Date()
+        guard lastChunk > deafUntil else { return }
+        guard state == .listening || state == .hearing || state == .thinking
+                || (canInterrupt && interruption == nil && (state == .speaking || state == .searching)) else { return }
+        detector.strict = state == .speaking || state == .searching
+        let event = detector.feed(SpeechDetector.loudness(pcm))
+        TalkBubble.shared.level(micLevel(pcm))
+        switch event {
+        case .began:
+            // Not finished after all, or an answer is being interrupted, or just a
+            // noise. Claude keeps thinking until there are words.
+            if state == .thinking || state == .speaking || state == .searching {
+                interruption = Interruption(from: state)
+                Self.tell(["pause": true])
+            }
+            state = .hearing
+            lastWords = ""; wordsAt = Date()
+            let s = RealtimeSession(key: key)
+            s.start()
+            for c in before { s.sendAudio(c) }
+            s.sendAudio(pcm)
+            uttered = Double(before.reduce(pcm.count) { $0 + $1.count }) / 48000
+            sentSeconds += uttered
+            before = []
+            speech = s
+        case .ended:
+            log("conversation: pause after \(detector.summary)")
+            detector.thisIsTheRoom()
+            if interruption != nil { settle() } else { finishTurn() }
+        case nil:
+            if state == .hearing, let s = speech {
+                s.sendAudio(pcm)
+                sentSeconds += Double(pcm.count) / 48000
+                uttered += Double(pcm.count) / 48000
+                let words = s.textsNow().delta
+                if words != lastWords { lastWords = words; wordsAt = Date() }
+                if interruption != nil, meant(words) { interrupt() }
+                TalkBubble.shared.words((said() + " " + words).trimmingCharacters(in: .whitespaces))
+                // Too loud a room for a pause to show: the words tell. They come
+                // about once a second.
+                let still = -wordsAt.timeIntervalSinceNow
+                if still > (words.isEmpty ? (interruption != nil ? 2 : 4) : 2.2) {
+                    log("conversation: no new words for \(String(format: "%.1f", still))s, \(detector.summary)")
+                    detector.thisIsTheRoom()
+                    if interruption != nil { settle() } else { finishTurn() }
+                }
+            } else {
+                before.append(pcm)
+                if before.count > 6 { before.removeFirst() }
+            }
+        }
+    }
+
+    // ── Interrupting an answer ──
+
+    private static func words(_ s: String) -> [String] {
+        s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+    private static let nods: Set<String> = ["угу", "ага", "мм", "ммм", "м", "мгм", "хм", "э", "эм", "а", "ну", "да", "так", "ок", "окей",
+                                            "понятно", "ясно", "хорошо", "uh", "huh", "mm", "hmm", "yeah", "ok", "okay"]
+    /// Only "stop" or "wait": nothing for Claude to answer.
+    private static let halts: Set<String> = ["стоп", "хватит", "подожди", "погоди", "подождите", "остановись", "тихо", "всё", "все",
+                                             "спасибо", "stop", "wait", "enough"]
+    private static func onlyHalts(_ s: String) -> Bool {
+        let w = words(s)
+        return w.contains { halts.contains($0) } && w.allSatisfy { halts.contains($0) || nods.contains($0) }
+    }
+    /// Whether these words are the user wanting to say something: more than a nod,
+    /// and not the answer itself, coming back from a loudspeaker.
+    private func meant(_ text: String) -> Bool {
+        let w = Self.words(text)
+        guard w.contains(where: { !Self.nods.contains($0) }) else { return false }
+        // By their beginnings: the endings of Russian words are often misheard.
+        let own = Set(Self.words(saying).map { $0.prefix(4) })
+        let new = w.filter { !own.contains($0.prefix(4)) }.count
+        return w.count <= 2 ? new == w.count : new * 2 >= w.count
+    }
+    /// It is a new question: the answer is over. Before there was an answer, it
+    /// is more of the same question.
+    private func interrupt() {
+        let more = interruption?.from == .thinking
+        interruption = nil
+        if more {
+            turn += 1
+            Self.tell(["stop": true])
+            TalkBubble.shared.set(.listening, said())
+            log("conversation: went on talking — added to the question")
+            return
+        }
+        interrupted = true
+        turn += 1
+        parts = []; question += 1
+        Self.tell(["stop": true])
+        TalkBubble.shared.set(.listening, "")
+        log("conversation: the answer was interrupted")
+    }
+    /// The talking stopped before it was clear what it was.
+    private func settle() {
+        guard let s = speech else { goOn(); return }
+        speech = nil
+        detector.rearm(); before = []
+        if let i = interruption { state = i.from }       // deaf until this is decided
+        s.commit()
+        let t = turn, seconds = uttered
+        DispatchQueue.global(qos: .userInitiated).async {
+            let began = Date()
+            while -began.timeIntervalSinceNow < (s.fellBack ? 6 : 2), !s.sawRejectedCommit() {
+                let c = s.segmentCounts()
+                if c.committed > 0 && c.completed >= c.committed { break }
+                usleep(20_000)
+            }
+            let text = s.finalText().trimmingCharacters(in: .whitespacesAndNewlines), viaBackup = !s.onInworld
+            s.close()
+            self.q.async {
+                if viaBackup { self.backupSeconds += seconds }
+                guard t == self.turn, self.interruption != nil else { return }
+                if self.meant(text) {
+                    self.interrupt()
+                    self.parts.append(text)
+                    self.detector.wasSpeech()
+                    self.state = .thinking
+                    self.asked = false
+                    self.askIfReady()
+                } else {
+                    log("conversation: not an interruption (\(text.count) chars) — going on")
+                    self.goOn()
+                }
+            }
+        }
+    }
+    private func goOn() {
+        guard let i = interruption else { return }
+        interruption = nil
+        detector.rearm(); before = []
+        if i.done { listen(); return }
+        state = i.from
+        if state == .thinking && !asked { askIfReady(); return }
+        Self.tell(["pause": false])
+    }
+    private static let orders = DispatchQueue(label: "echo.conversation.orders")     // kept in order
+    private static func tell(_ body: [String: Any]) {
+        orders.async { if let h = connect(wait: 0) { request(body, on: h) } }
+    }
+
+    /// The question so far.
+    private func said() -> String {
+        parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The speaker paused: get the exact words, then ask.
+    private func finishTurn() {
+        guard let s = speech else { listen(); return }
+        speech = nil
+        state = .thinking
+        detector.rearm()
+        before = []
+        TalkBubble.shared.set(.thinking, (said() + " " + s.textsNow().delta).trimmingCharacters(in: .whitespaces))
+        s.commit()
+        let at = parts.count, mine = question, seconds = uttered
+        asked = false
+        parts.append(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let began = Date()
+            while -began.timeIntervalSinceNow < (s.fellBack ? 6 : 4) {
+                let c = s.segmentCounts()
+                if s.sawRejectedCommit() || (c.committed > 0 && c.completed >= c.committed) { break }
+                usleep(20_000)
+            }
+            let text = s.finalText().trimmingCharacters(in: .whitespacesAndNewlines)
+            let viaBackup = !s.onInworld
+            s.close()
+            self.q.async {
+                if viaBackup { self.backupSeconds += seconds }
+                guard mine == self.question else { return }
+                self.parts[at] = text
+                if !text.isEmpty { self.detector.wasSpeech() }
+                self.askIfReady()
+            }
+        }
+    }
+
+    /// Ask once the speaker has paused and every piece is transcribed.
+    private func askIfReady() {
+        guard state == .thinking, !parts.contains(where: { $0 == nil }) else { return }
+        let text = said()
+        if text.filter({ $0.isLetter || $0.isNumber }).count < 2 {   // a cough, a door
+            log("conversation: a sound, no words")
+            if ending { finish("Globe was pressed") } else { listen(afterWords: false) }
+            return
+        }
+        if interrupted, !ending, Self.onlyHalts(text) {
+            log("conversation: told to stop — listening")
+            listen()
+            return
+        }
+        TalkBubble.shared.set(.thinking, text)
+        // No closing punctuation: the transcriber heard a sentence break off.
+        let brokenOff = !ending && !(text.last.map { ".!?…".contains($0) } ?? true)
+        // Inworld ends even half a sentence with a full stop. So after one, Claude
+        // begins at once but isn't heard before this, and talking on still counts.
+        let hold = !ending && !brokenOff && text.last == "." ? 1.2 : 0
+        let t = turn
+        q.asyncAfter(deadline: .now() + (brokenOff ? 1.5 : 0)) {
+            guard t == self.turn, self.state == .thinking, !self.asked else { return }
+            self.asked = true
+            log("conversation: question, \(text.count) chars in \(self.parts.count) part(s)\(brokenOff ? ", waited for more" : "")")
+            let more = self.parts.count > 1
+            DispatchQueue.global(qos: .userInitiated).async { self.ask(text, hold: hold, more: more, turn: t) }
+        }
+    }
+
+    /// The silence that ends the conversation counts from the last words: a noise
+    /// doesn't start it over.
+    private func listen(afterWords: Bool = true) {
+        detector.rearm()
+        before = []
+        parts = []; question += 1
+        if afterWords { lastSpeech = Date() }
+        state = .listening
+        TalkBubble.shared.set(.listening, typing.isEmpty ? Self.hint : typing)
+    }
+
+    // ── talk.py ──
+    private static let socketPath =
+        NSString(string: "~/Library/Application Support/Echo/talk.sock").expandingTildeInPath
+
+    private static func connect(wait: TimeInterval) -> FileHandle? {
+        let deadline = Date().addingTimeInterval(wait)
+        repeat {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var a = sockaddr_un()
+            a.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &a.sun_path) { p in
+                p.copyBytes(from: Array(socketPath.utf8).prefix(p.count - 1))
+            }
+            let ok = withUnsafePointer(to: &a) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            if ok == 0 { return FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+            close(fd)
+            usleep(100_000)
+        } while Date() < deadline
+        return nil
+    }
+    private static func request(_ body: [String: Any], on h: FileHandle) {
+        guard var d = try? JSONSerialization.data(withJSONObject: body) else { return }
+        d.append(10)
+        try? h.write(contentsOf: d)
+    }
+
+    private func ask(_ text: String, hold: Double, more: Bool, turn t: Int) {
+        q.async { if t == self.turn { self.saying = ""; self.interrupted = false } }
+        Self.orders.sync {}                  // a stop meant for the last answer goes first
+        guard let h = Self.connect(wait: 6) else {
+            q.async { self.fail("Claude's process isn't running. Press Globe + C to try again.", turn: t) }
+            return
+        }
+        Self.request(["ask": text, "hold": hold, "more": more], on: h)
+        var pending = Data()
+        while true {
+            let d = h.availableData
+            if d.isEmpty { break }
+            pending.append(d)
+            while let nl = pending.firstIndex(of: 10) {
+                let line = String(data: pending[pending.startIndex..<nl], encoding: .utf8) ?? ""
+                pending = Data(pending[(nl + 1)...])
+                if line == "SPEAKING" {
+                    q.async {
+                        guard t == self.turn else { return }
+                        if self.interruption != nil {
+                            self.interruption?.from = .speaking
+                            Self.tell(["pause": true])       // it began after the first one
+                            return
+                        }
+                        if self.state != .speaking { self.detector.rearm(); self.before = [] }
+                        self.state = .speaking
+                        TalkBubble.shared.set(.speaking, Self.hint)
+                    }
+                } else if line.hasPrefix("SAYS ") {
+                    q.async { if t == self.turn { self.saying += " " + line.dropFirst(5) } }
+                } else if line.hasPrefix("TYPING ") {
+                    let mode = String(line.dropFirst(7))
+                    q.async {
+                        self.typing = mode == "off" ? "" : mode
+                    }
+                } else if line.hasPrefix("SEARCHING") {
+                    q.async {
+                        guard t == self.turn else { return }
+                        if self.interruption != nil { self.interruption?.from = .searching; return }
+                        self.state = .searching
+                        TalkBubble.shared.set(.searching, line.hasSuffix("web") ? "On the web" : line.hasSuffix("mac") ? "Working on your Mac" : "Looking through your past chats")
+                    }
+                } else if line == "BYE" {
+                    q.async {
+                        guard t == self.turn else { return }
+                        if self.interruption != nil { self.interruption?.done = true; return }
+                        self.finish("told to disconnect")
+                    }
+                    return
+                } else if line == "DONE" {
+                    // The room keeps the last word for a moment.
+                    q.asyncAfter(deadline: .now() + 0.3) {
+                        guard t == self.turn else { return }
+                        if self.interruption != nil { self.interruption?.done = true; return }
+                        if self.ending { self.finish("Globe was pressed") } else { self.listen() }
+                    }
+                    return
+                } else if line.hasPrefix("ERROR") {
+                    q.async { self.fail(String(line.dropFirst(6)), turn: t) }
+                    return
+                }
+            }
+        }
+        q.async { self.fail("Claude's process stopped.", turn: t) }
+    }
+
+    // ── Ending ──
+
+    /// Globe during a conversation. Mid-sentence, that sentence is still
+    /// answered; otherwise everything stops at once.
+    func globePressed() {
+        unlink(conversationEndPath)
+        q.async {
+            if self.state == .hearing, self.interruption == nil {
+                self.ending = true
+                detachHold()
+                self.finishTurn()
+            } else { self.finish("Globe was pressed") }
+        }
+    }
+    func end(why: String) { q.async { self.finish(why) } }
+
+    private func stop() {
+        turn += 1
+        question += 1
+        interruption = nil
+        state = .off
+        detachHold()
+        OtherSound.shared.restore()
+        speech?.close(); speech = nil
+        lastGlobePress = Date()              // the ready window counts from here
+        setActive(false)
+        setOwnMicrophone(nil)
+        Chime.play(Chime.end)
+        // Then the usual microphone again: changing it interrupts the headphones' sound.
+        micStaysUntil = Date() + Chime.seconds
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Chime.seconds) { maintainMic() }
+        Self.tell(["stop": true, "heard": sentSeconds, "backup": backupSeconds])
+    }
+    private func finish(_ why: String) {
+        guard state != .off else { return }
+        stop()
+        TalkBubble.shared.hide()
+        log("conversation: off — \(why). \(String(format: "%.0f", sentSeconds))s of speech was sent for transcription")
+    }
+    private func fail(_ why: String, turn t: Int) {
+        guard t == turn, state != .off else { return }
+        stop()
+        log("conversation: failed — \(why)")
+        TalkBubble.shared.set(.failed, why)
+        let shown = turn
+        q.asyncAfter(deadline: .now() + 6) { if shown == self.turn { TalkBubble.shared.hide() } }
+    }
+
+    /// About once a second from the poll loop.
+    func check() {
+        guard isActive else { return }
+        q.async {
+            // A noise may be going on; if it is speech, words show within seconds.
+            let noise = self.state == .hearing && self.interruption == nil && self.said().isEmpty
+                && !self.lastWords.contains(where: { $0.isLetter })
+            guard self.state == .listening || noise else { return }
+            if -self.lastSpeech.timeIntervalSinceNow > Self.quietLimit + (noise ? 3 : 0) { self.finish("\(Int(Self.quietLimit))s of silence") }
+            else if -self.lastChunk.timeIntervalSinceNow > 8 { self.fail("The microphone isn't delivering sound.", turn: self.turn) }
+        }
+    }
+}
+
+/// Globe + C arrived during a hold: that hold is no dictation. Closed as if it
+/// had been a tap, which also sends on a dictation it had taken back.
+var holdBecameTalk = false
+func startConversation() {
+    holdBecameTalk = true
+    stopRecording()
+    holdBecameTalk = false
+    Conversation.shared.begin(key: apiKey)
+}
+
+/// The play button of the headphones starts a conversation, and ends it.
+///
+/// macOS sends that press to the app that last played something, so Echo poses as
+/// that app while headphones are in use, and takes the place back when another app
+/// gets it. Always as "paused" while idle: the headphones then send Play for a
+/// press, and Pause mostly when they are taken out of the ears.
+///
+/// A keyboard's play key arrives as a toggle instead. That one, and next and
+/// previous, are handed on to the app whose place this is.
+final class HeadphoneButton {
+    static let shared = HeadphoneButton()
+    static let settingPath = NSString(string: "~/Library/Application Support/Echo/headphone_button").expandingTildeInPath
+    private var holding = false, connected = false, ownUntil = Date.distantPast, awayUntil = Date.distantPast
+    private var lastPress = Date.distantPast, since = Date.distantPast
+    private var retakes: [Date] = []
+    private var timer: Timer?, muteNote: Any?
+    var talk: () -> Void = {}
+    private let info = MPNowPlayingInfoCenter.default()
+    private typealias Send = @convention(c) (UInt32, CFDictionary?) -> Bool
+    private let send: Send? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY),
+              let f = dlsym(h, "MRMediaRemoteSendCommand") else { return nil }
+        return unsafeBitCast(f, to: Send.self)
+    }()
+
+    /// On the main thread, once.
+    func start() {
+        var token: Int32 = 0
+        notify_register_dispatch("com.apple.MediaRemote.activePlayerPathDidChange", &token, .main) { _ in
+            guard self.holding, Date() > self.ownUntil, Date() > self.awayUntil else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.retake() }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in self.look() }
+        watchMute()
+    }
+    private var wanted: Bool {
+        let raw = (try? String(contentsOfFile: Self.settingPath, encoding: .utf8)) ?? ""
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0" && headphonesInUse()
+    }
+    private func look() {
+        let want = wanted
+        if want && !holding && Date() > awayUntil {
+            holding = true
+            take()
+            if !connected { connected = true; since = Date(); log("headphone button: Echo's") }
+        } else if !want && connected {
+            holding = false; connected = false
+            release()
+            log("headphone button: given back")
+        }
+    }
+    private var commands: [(MPRemoteCommand, () -> Void)] {
+        let c = MPRemoteCommandCenter.shared()
+        return [(c.playCommand, { self.pressed("Play") }), (c.pauseCommand, { self.pressed("Pause") }),
+                (c.togglePlayPauseCommand, { self.handOn(2) }),
+                (c.nextTrackCommand, { self.handOn(4) }), (c.previousTrackCommand, { self.handOn(5) })]
+    }
+    private var listening = false
+    private func take() {
+        if !listening {
+            listening = true
+            for (cmd, act) in commands {
+                cmd.isEnabled = true
+                cmd.addTarget { _ in DispatchQueue.main.async(execute: act); return .success }
+            }
+        }
+        ownUntil = Date() + 1.5
+        info.nowPlayingInfo = [MPMediaItemPropertyTitle: "Talk to Claude", MPMediaItemPropertyArtist: "Echo"]
+        info.playbackState = .playing                    // this is what wins the place
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.show() }
+    }
+    /// Two apps that both insist would trade the place forever.
+    private func retake() {
+        guard holding, Date() > awayUntil else { return }
+        retakes = retakes.filter { -$0.timeIntervalSinceNow < 60 } + [Date()]
+        if retakes.count > 8 {
+            awayUntil = Date() + 60; holding = false
+            release()
+            log("headphone button: another app keeps taking it — trying again in a minute")
+            return
+        }
+        take()
+    }
+    /// Without commands an app can't have the place; clearing the info isn't enough.
+    private func release() {
+        for (cmd, _) in commands { cmd.removeTarget(nil); cmd.isEnabled = false }
+        listening = false
+        info.nowPlayingInfo = nil
+        info.playbackState = .stopped
+    }
+    /// Playing during a conversation, so that a press, or taking them out, is a Pause.
+    private func show() {
+        guard holding else { return }
+        info.playbackState = Conversation.shared.isActive ? .playing : .paused
+    }
+    /// With their microphone in use, AirPods send a press as "mute" instead.
+    /// macOS only sends it to an app that also listens for the notification, see the end.
+    private func watchMute() {
+        try? AVAudioApplication.shared.setInputMuteStateChangeHandler { muted in
+            guard muted else { return true }                 // undone, below
+            DispatchQueue.main.async {
+                self.pressed("Mute")
+                do { try AVAudioApplication.shared.setInputMuted(false) }
+                catch { log("headphone button: could not unmute — \(error)") }
+            }
+            return true
+        }
+        // Only counts once the handler above has set the audio application up.
+        muteNote = NotificationCenter.default.addObserver(forName: AVAudioApplication.inputMuteStateChangeNotification,
+                                                          object: nil, queue: .main) { _ in }
+    }
+    func conversationChanged() {
+        DispatchQueue.main.async { self.ownUntil = max(self.ownUntil, Date() + 1); self.show() }
+    }
+
+    private func pressed(_ what: String) {
+        guard holding, -lastPress.timeIntervalSinceNow > 0.7 else { return }
+        lastPress = Date()
+        if Conversation.shared.isActive {
+            log("headphone button: \(what) — ends the conversation")
+            Conversation.shared.end(why: "the headphone button was pressed")
+            return
+        }
+        // Some send Play by themselves on connecting.
+        guard -since.timeIntervalSinceNow > 3 else { log("headphone button: \(what) right after connecting — ignored"); return }
+        if what == "Mute" { return }                     // only ever ends one
+        if what == "Play" { begin(what); return }
+        // Out of the ears, the sound moves elsewhere in a moment.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            if headphonesInUse() { self.begin(what) } else { log("headphone button: Pause, headphones gone — ignored") }
+        }
+    }
+    private func begin(_ what: String) {
+        stateLock.lock(); let busy = isRecording; stateLock.unlock()
+        guard !busy, !Conversation.shared.isActive else { return }
+        log("headphone button: \(what) — starts a conversation")
+        DispatchQueue.global(qos: .userInitiated).async { self.talk() }
+    }
+    private func handOn(_ command: UInt32) {
+        guard holding else { return }
+        awayUntil = Date() + 2
+        holding = false                                  // look() takes it back
+        release()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            let ok = self.send?(command, nil) ?? false
+            log("headphone button: command \(command) handed on\(ok ? "" : " — failed")")
+        }
+    }
+}
+
+// Left by a recorder that died mid-conversation; the listener would keep
+// treating Globe as "end it".
+unlink(conversationPath); unlink(conversationEndPath)
+
 let pollThread = Thread {
     log("poll thread running")
     var recording = false
+    var ticks = 0
     while true {
+        ticks += 1
+        if Conversation.shared.isActive {
+            if FileManager.default.fileExists(atPath: conversationEndPath) { Conversation.shared.globePressed() }
+            if ticks % 20 == 0 { Conversation.shared.check() }
+        } else if recording,
+                  let at = (try? FileManager.default.attributesOfItem(atPath: talkFlagPath))?[.modificationDate] as? Date,
+                  at >= recordingStartedAt.addingTimeInterval(-0.2) {
+            stateLock.lock(); let live = isRecording; stateLock.unlock()
+            if live { startConversation() }
+        }
         let want = FileManager.default.fileExists(atPath: startFlag)
         if want && !recording {
             recording = true
@@ -2659,6 +4588,7 @@ let pollThread = Thread {
     }
 }
 _ = goClick
+_ = (Chime.start.count, Chime.end.count)
 askForMicrophone()
 pollThread.qualityOfService = .userInteractive
 pollThread.start()
@@ -2692,4 +4622,6 @@ log("record_realtime daemon started")
 // what silently never fired. .accessory = no dock icon, no menu bar.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+HeadphoneButton.shared.talk = { Conversation.shared.beginOnHeadphones(key: apiKey) }
+HeadphoneButton.shared.start()
 app.run()

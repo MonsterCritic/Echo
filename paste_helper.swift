@@ -374,7 +374,10 @@ if let i = args.firstIndex(of: "--capture"), i + 1 < args.count {
 
     // "send": auto send is on. Everything happens here, in one go. Otherwise the
     // caller pastes, and the file's arrival is the whole signal.
-    if text.hasPrefix("send") { AutoSend.run(field: field, caret: caret, chatURL: chatURL) }
+    // ("send-dry" stops short of pasting, for testing.)
+    if text.hasPrefix("send") {
+        AutoSend.run(field: field, caret: caret, chatURL: chatURL, dry: text.hasPrefix("send-dry"))
+    }
 
     switch returnFocus(to: field, caret: caret) {
     case .unmoved:  print("UNMOVED:\(lastRole)");  exit(4)
@@ -429,7 +432,7 @@ if let i = args.firstIndex(of: "--pin-chat"), i + 1 < args.count {
     exit(0)
 }
 
-// --send-to-chat <url>: paste the clipboard into that chat's message box, press
+// --send-to-chat <url or session id>: paste the clipboard into that chat's message box, press
 // Return, then give focus back to wherever it was.
 //   exit 0 — sent
 //   exit 3 — the chat is not on screen in any Claude window (stderr says why)
@@ -483,6 +486,167 @@ if let i = args.firstIndex(of: "--send-to-chat"), i + 1 < args.count {
         AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     }
     exit(0)
+}
+
+// --type-mode: hold the focused text field and insert into it whatever comes on
+// stdin, one {"text", "send"} per line, until stdin closes (typing_mode.py).
+//   first line out: "READY|<app>", or exit 3 with the reason on stderr
+//   then one per line in: TYPED, SENT, UNCHANGED (Return pressed, text still there),
+//   NOT_SEEN (pasted, no sign of it, not sent), EMPTY (nothing to send), TERMINAL
+//   (Return is not pressed there), MOVED (another field: nothing was done, and the
+//   text is left on the clipboard)
+//
+// Text is spoken without looking, and may be sent at once, so it goes only where the
+// mode was turned on: the same field, or, as web apps rebuild theirs, the same kind
+// of field in a window with the same title; a Claude chat goes by its address. An
+// app that shows several people's chats in one field under one title looks the same.
+if args.contains("--type-mode") {
+    func no(_ why: String) -> Never {
+        FileHandle.standardError.write((why + "\n").data(using: .utf8)!); exit(3)
+    }
+    guard trusted else { no("ACCESSIBILITY_NOT_GRANTED") }
+    var start: AXUIElement?
+    let until = Date().addingTimeInterval(1)
+    repeat {
+        if let el = focusedElement(), let role = axAttr(el, kAXRoleAttribute as String) as? String,
+           acceptsText(el, role: role) { start = el; break }
+        usleep(60_000)
+    } while Date() < until
+    guard var field = start else { no("NO_TEXT_FIELD_IS_FOCUSED") }
+    if axAttr(field, kAXSubroleAttribute as String) as? String == kAXSecureTextFieldSubrole as String { no("IT_IS_A_PASSWORD_FIELD") }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(field, &pid) == .success else { no("NO_TEXT_FIELD_IS_FOCUSED") }
+    let app = AXUIElementCreateApplication(pid)
+    enableAX(app, pid)
+    let running = NSRunningApplication(processIdentifier: pid)
+    let id = (running?.bundleIdentifier ?? "").lowercased()
+
+    func label(_ el: AXUIElement) -> String {
+        [kAXRoleAttribute, kAXDescriptionAttribute, kAXTitleAttribute].map { axAttr(el, $0 as String) as? String ?? "" }.joined(separator: "|")
+    }
+    func window(_ el: AXUIElement) -> String {
+        guard let w = axAttr(el, kAXWindowAttribute as String) else { return "" }
+        let t = axAttr(w as! AXUIElement, kAXTitleAttribute as String) as? String ?? ""
+        return String(t.filter { $0.isLetter }).lowercased()        // not "(2) …", an unread count
+    }
+    let chat = enclosingChat(of: field)?.0, title = window(field), kind = label(field)
+    let terminal = ["terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper"].contains { id.contains($0) }
+        || kind.lowercased().contains("terminal")
+    func here() -> Bool {
+        guard (axAttr(app, kAXFrontmostAttribute as String) as? Bool) == true,
+              let now = focusedElement(pid: pid) else { return false }
+        if let chat = chat {
+            guard enclosingChat(of: now)?.0 == chat, label(now) == kind else { return false }
+        } else if window(now) != title || (!CFEqual(now, field) && label(now) != kind) { return false }
+        field = now
+        return true
+    }
+    func contents() -> String? {
+        let n = axAttr(field, kAXNumberOfCharactersAttribute as String) as? Int
+        let v = axAttr(field, kAXValueAttribute as String) as? String
+        return n == nil && v == nil ? nil : "\(n ?? -1) \(v ?? "")"
+    }
+    func changed(from old: String?, within s: TimeInterval) -> Bool {
+        guard let old = old else { usleep(350_000); return true }    // it does not report its contents
+        let end = Date().addingTimeInterval(s)
+        while Date() < end {
+            usleep(30_000)
+            if let now = contents(), now != old { return true }
+        }
+        return false
+    }
+    let board = NSPasteboard.general
+    func put(_ text: String) { board.clearContents(); board.setString(text, forType: .string) }
+
+    func handle(_ text: String, send: Bool) -> String {
+        guard here() else {
+            if !text.isEmpty { put(text) }
+            return "MOVED"
+        }
+        if !text.isEmpty {
+            let kept: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { old in
+                let item = NSPasteboardItem()
+                for t in old.types { if let d = old.data(forType: t) { item.setData(d, forType: t) } }
+                return item
+            }
+            let before = contents()
+            put(text)
+            let mine = board.changeCount
+            postKey(0x09, command: true)      // Cmd+V
+            let landed = changed(from: before, within: 1.5)
+            usleep(120_000)                   // let the editor settle, and read the clipboard
+            if board.changeCount == mine { board.clearContents(); board.writeObjects(kept) }
+            guard landed else { return "NOT_SEEN" }
+        }
+        guard send else { return "TYPED" }
+        if terminal { return "TERMINAL" }
+        guard here() else { return "UNCHANGED" }
+        if let v = axAttr(field, kAXValueAttribute as String) as? String,
+           v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "EMPTY" }
+        let before = contents()
+        postKey(0x24, command: false)         // Return
+        return changed(from: before, within: 1.5) ? "SENT" : "UNCHANGED"
+    }
+
+    setvbuf(stdout, nil, _IOLBF, 0)
+    print("READY|\(running?.localizedName ?? "?")")
+    while let line = readLine() {
+        guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { print("NOT_SEEN"); continue }
+        print(handle(o["text"] as? String ?? "", send: o["send"] as? Bool ?? false))
+    }
+    exit(0)
+}
+
+// --press-return [--contains <text>] [--dry]: press Return in the focused text
+// field of the front app, which sends the message in most of them.
+//   exit 0 — pressed; stdout "<app>|EMPTIED", or "<app>|UNCHANGED" when the text is
+//            still there, so it was probably not sent
+//   exit 3 — not pressed (stderr says why)
+//
+// Return means different things in different places, so only a text field that has
+// something in it will do: in a dialog it would press the default button, and in
+// a terminal it would run a command. --contains waits for the field to hold that
+// text, as a chat that was just opened takes a moment to come up.
+if let i = args.firstIndex(of: "--press-return") {
+    func no(_ why: String) -> Never {
+        FileHandle.standardError.write((why + "\n").data(using: .utf8)!); exit(3)
+    }
+    guard trusted else { no("ACCESSIBILITY_NOT_GRANTED") }
+    func bare(_ s: String) -> String { String(s.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }) }
+    var wanted = ""
+    if i + 2 < args.count, args[i + 1] == "--contains" { wanted = String(bare(args[i + 2]).prefix(40)) }
+    let terminals = ["terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper"]
+
+    var why = "NO_TEXT_FIELD_IS_FOCUSED"
+    let deadline = Date().addingTimeInterval(wanted.isEmpty ? 0.8 : 4)
+    repeat {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        guard let app = NSWorkspace.shared.frontmostApplication else { continue }
+        let id = (app.bundleIdentifier ?? "").lowercased()
+        if terminals.contains(where: { id.contains($0) }) { no("IT_IS_A_TERMINAL") }
+        guard let el = focusedElement(pid: app.processIdentifier),
+              let role = axAttr(el, kAXRoleAttribute as String) as? String, acceptsText(el, role: role) else {
+            why = "NO_TEXT_FIELD_IS_FOCUSED"; continue
+        }
+        if axAttr(el, kAXSubroleAttribute as String) as? String == kAXSecureTextFieldSubrole as String { no("IT_IS_A_PASSWORD_FIELD") }
+        let label = [kAXDescriptionAttribute, kAXTitleAttribute].compactMap { axAttr(el, $0 as String) as? String }
+        if label.contains(where: { $0.lowercased().contains("terminal") }) { no("IT_IS_A_TERMINAL") }
+        func text() -> String? { (axAttr(el, kAXValueAttribute as String) as? String).map(bare) }
+        let before = text()
+        if !wanted.isEmpty, before?.contains(wanted) != true { why = "THE_TEXT_IS_NOT_IN_THE_FOCUSED_FIELD"; continue }
+        if before?.isEmpty == true { why = "THE_FIELD_IS_EMPTY"; continue }
+        let name = app.localizedName ?? "?"
+        if args.contains("--dry") { print("\(name)|READY"); exit(0) }
+        postKey(0x24, command: false)     // Return
+        for _ in 0..<15 {
+            usleep(100_000)
+            if text() != before { break }
+        }
+        let now = text()
+        print("\(name)|" + (before != nil && now == before ? "UNCHANGED" : "EMPTIED"))
+        exit(0)
+    } while Date() < deadline
+    no(why)
 }
 
 print(frontBefore)   // stdout → caller logs this
@@ -752,7 +916,8 @@ func findChatBox(in app: AXUIElement, url: String) -> (AXUIElement, AXUIElement)
         while !queue.isEmpty && seen < 40_000 {
             let e = queue.removeFirst(); seen += 1
             if (axAttr(e, kAXRoleAttribute as String) as? String) == "AXWebArea",
-               axAttr(e, "AXURL").map({ "\($0)" }) == url {
+               let at = axAttr(e, "AXURL").map({ "\($0)" }),
+               at == url || (url.hasPrefix("local_") && at.contains("/epitaxy/") && at.contains(url)) {
                 // The message box is this chat's own "Prompt" text area.
                 var inner = [e]; var n = 0
                 while !inner.isEmpty && n < 40_000 {
@@ -796,11 +961,24 @@ func postKey(_ key: CGKeyCode, command: Bool) {
 /// the pasted text has shown up in it. Anything less and the message is left
 /// unsent for the caller to report.
 enum AutoSend {
-    static func run(field: AXUIElement, caret: CFTypeRef?, chatURL: String?) -> Never {
+    private static let began = Date()
+    /// Timed progress for the caller's log: a miss must say where it happened.
+    private static func note(_ s: String) {
+        let ms = Int(-began.timeIntervalSinceNow * 1000)
+        FileHandle.standardError.write("note:\(ms)ms \(s)\n".data(using: .utf8)!)
+    }
+    private static func short(_ url: String?) -> String { url.map { "…" + $0.suffix(6) } ?? "no answer" }
+
+    static func run(field: AXUIElement, caret: CFTypeRef?, chatURL: String?, dry: Bool) -> Never {
+        _ = began
         func fail(_ why: String) -> Never {
             FileHandle.standardError.write((why + "\n").data(using: .utf8)!)
             exit(3)
         }
+        // For every element this process asks from here on. An app in the middle
+        // of redrawing answers nothing, and the system default is to wait
+        // seconds for each question: one busy moment used up the whole attempt.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.4)
         // This process has waited without a run loop, so NSWorkspace still
         // believes in whichever app was in front when it started.
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
@@ -812,26 +990,65 @@ enum AutoSend {
         guard AXUIElementGetPid(field, &pid) == .success else { fail("FIELD_HAS_NO_APP") }
         let app = AXUIElementCreateApplication(pid)
         enableAX(app, pid)
+        AXUIElementSetMessagingTimeout(app, 0.4)
 
-        // A rebuilt message box: look the chat up again by its address.
-        var box = field, boxCaret = caret
-        var probe: CFTypeRef?
-        if AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &probe) == .invalidUIElement {
-            guard let url = chatURL, let (_, found) = findChatBox(in: app, url: url) else { fail("FIELD_GONE") }
-            box = found
-            boxCaret = nil
+        /// The box to type into, or why there is none right now. A Claude chat
+        /// goes by its address: the app rebuilds the message box, and a box can
+        /// outlive a switch to another chat.
+        func locate() -> (box: AXUIElement?, caret: CFTypeRef?, why: String) {
+            guard let url = chatURL else {
+                var probe: CFTypeRef?
+                let e = AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &probe)
+                return e == .invalidUIElement ? (nil, nil, "FIELD_GONE") : (field, caret, "")
+            }
+            let at = enclosingChat(of: field)?.0
+            if at == url { return (field, caret, "") }
+            if let (_, found) = findChatBox(in: app, url: url) { return (found, nil, "") }
+            return (nil, nil, "CHAT_NOT_ON_SCREEN (wanted \(short(url)), box is in \(short(at)))")
+        }
+        func focused(_ el: AXUIElement) -> Bool {
+            guard (axAttr(app, kAXFrontmostAttribute as String) as? Bool) == true,
+                  let now = focusedElement(pid: pid) else { return false }
+            return CFEqual(now, el)
         }
 
-        let moved: Bool
-        switch returnFocus(to: box, caret: boxCaret) {
-        case .unmoved: moved = false
-        case .restored: moved = true
-        case .failed(let why): goBack(prevApp, prevField, prevCaret, from: pid); fail(why)
+        // Nothing has been typed yet, so trying again is free. Stops well inside
+        // the caller's patience; a plain field that is gone stays gone.
+        var ready: AXUIElement?
+        var moved = false, why = "", tries = 0
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            tries += 1
+            if tries > 1 { usleep(150_000) }
+            let spot = locate()
+            guard let b = spot.box else {
+                why = spot.why
+                if chatURL == nil { break }
+                continue
+            }
+            switch returnFocus(to: b, caret: spot.caret) {
+            case .unmoved: break
+            case .restored: moved = true
+            case .failed(let w): moved = true; why = w; continue
+            }
+            if !focused(b) { why = "NOT_FOCUSED"; continue }
+            if let url = chatURL, let at = enclosingChat(of: b)?.0, at != url { why = "CHAT_CHANGED"; continue }
+            ready = b
+        } while ready == nil && Date() < deadline
+        guard let box = ready else {
+            if moved { goBack(prevApp, prevField, prevCaret, from: pid) }
+            note("gave up after \(tries) tries")
+            fail(why)
         }
-        if let url = chatURL, enclosingChat(of: box)?.0 != url {
-            goBack(prevApp, prevField, prevCaret, from: pid)
-            fail("DIFFERENT_CHAT")
+        if tries > 1 { note("ready on try \(tries), after \(why)") }
+        func hasFocus() -> Bool {
+            for i in 0..<6 {
+                if i > 0 { usleep(60_000) }
+                if focused(box) { return true }
+            }
+            return false
         }
+        if dry { print("READY moved=\(moved) tries=\(tries)"); note("dry run done"); exit(7) }
 
         // Both, since web editors do not all keep both up to date. nil only when
         // the field reports neither.
@@ -840,12 +1057,6 @@ enum AutoSend {
             let v = axAttr(box, kAXValueAttribute as String) as? String
             return n == nil && v == nil ? nil : "\(n ?? -1) \(v ?? "")"
         }
-        func hasFocus() -> Bool {
-            guard (axAttr(app, kAXFrontmostAttribute as String) as? Bool) == true,
-                  let now = focusedElement(pid: pid) else { return false }
-            return CFEqual(now, box)
-        }
-        guard hasFocus() else { goBack(prevApp, prevField, prevCaret, from: pid); fail("LOST_FOCUS") }
 
         let before = contents()
         stage("pasting")                  // from here on the caller must not paste again

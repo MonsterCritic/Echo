@@ -11,7 +11,8 @@
 //
 // Exits once stdin closes AND every scheduled buffer has finished playing, so
 // the caller can simply wait on the process. SIGTERM/SIGINT stop immediately,
-// which is what the Stop Speaking control relies on.
+// which is what the Stop Speaking control relies on. SIGUSR1 pauses, SIGUSR2
+// goes on: Echo's conversation does that when the user starts talking.
 
 import AVFoundation
 import Foundation
@@ -42,6 +43,7 @@ do { try engine.start() } catch { die("engine start failed: \(error)") }
 let lock = NSLock()
 var scheduled = 0
 var inputDone = false
+var started = false
 
 func bufferFinished() {
     lock.lock(); scheduled -= 1; lock.unlock()
@@ -55,6 +57,23 @@ for sig in [SIGTERM, SIGINT] {
     src.resume()
     signal(sig, SIG_IGN)
     signalSources.append(src)      // keep alive for the process lifetime
+}
+
+var paused = false
+func setPaused(_ p: Bool) {
+    lock.lock(); paused = p; let go = started; lock.unlock()
+    if p { player.pause() } else if go { player.play() }
+}
+for (sig, p) in [(SIGUSR1, true), (SIGUSR2, false)] {
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+    signal(sig, SIG_IGN)
+    src.setEventHandler { setPaused(p) }
+    src.resume()
+    signalSources.append(src)
+}
+func begin() {
+    lock.lock(); started = true; let p = paused; lock.unlock()
+    if !p { player.play() }
 }
 
 func schedule(_ data: Data) {
@@ -80,7 +99,6 @@ var totalBytes = 0
 // Pre-roll a little audio before starting so the very first buffers don't
 // underrun on a slow first TCP segment.
 let preRollBytes = Int(sampleRate) * 2 / 10          // 100ms
-var started = false
 
 while true {
     let chunk = stdinHandle.availableData
@@ -95,12 +113,11 @@ while true {
     }
     if !data.isEmpty { schedule(data) }
     if !started && totalBytes >= preRollBytes {
-        player.play()
-        started = true
+        begin()
     }
 }
 inputDone = true
-if !started { player.play() }        // short clip: never reached the pre-roll
+if !started { begin() }              // short clip: never reached the pre-roll
 
 // Wait for the queue to drain.
 while true {

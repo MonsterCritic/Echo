@@ -60,6 +60,13 @@ func micReadySetting() -> String {
     return (raw.isEmpty || raw == "1") ? "10" : raw
 }
 
+/// Read by the recorder about once a second; missing means on.
+let headphoneButtonFile = NSString(string: "~/Library/Application Support/Echo/headphone_button").expandingTildeInPath
+func headphoneButtonOn() -> Bool {
+    let raw = (try? String(contentsOfFile: headphoneButtonFile, encoding: .utf8)) ?? ""
+    return raw.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+}
+
 let preferredInputFile = NSString(string: "~/Library/Application Support/Echo/preferred_input")
                          .expandingTildeInPath
 
@@ -571,6 +578,14 @@ class StatusController: NSObject, NSMenuDelegate {
         ready.submenu = readyMenu
         menu.addItem(ready)
 
+        let phones = NSMenuItem(title: "Headphone Button Talks to Claude", action: #selector(toggleHeadphoneButton),
+                                keyEquivalent: "")
+        phones.target = self
+        phones.state = headphoneButtonOn() ? .on : .off
+        phones.toolTip = "While headphones are in use, their play button starts and ends a conversation "
+            + "instead of controlling music. The keyboard's play key still controls music."
+        menu.addItem(phones)
+
         // ── Language of the pasted text ──────────────────────────────────────
         let lang = pastedLanguage()
         let langRoot = NSMenuItem(title: "Language: \(lang == "ru" ? "Russian" : "English")",
@@ -885,6 +900,10 @@ class StatusController: NSObject, NSMenuDelegate {
         try? FileManager.default.createDirectory(atPath: (micAlwaysOnFile as NSString).deletingLastPathComponent,
                                                  withIntermediateDirectories: true)
         try? (code + "\n").write(toFile: micAlwaysOnFile, atomically: true, encoding: .utf8)
+    }
+
+    @objc func toggleHeadphoneButton() {
+        try? (headphoneButtonOn() ? "0\n" : "1\n").write(toFile: headphoneButtonFile, atomically: true, encoding: .utf8)
     }
 
     @objc func pickDelay(_ sender: NSMenuItem) {

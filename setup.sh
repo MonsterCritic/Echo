@@ -15,6 +15,15 @@ cd "$SCRIPT_DIR"
 BIN_DIR="$HOME/Library/Application Support/Echo/bin"
 mkdir -p "$BIN_DIR"
 
+# macOS ties the Microphone and Accessibility permissions to the signature. An
+# ad-hoc one changes with every build, so each rebuild asks again; a self-signed
+# certificate with this name (Keychain Access > Certificate Assistant > Create a
+# Certificate, type Code Signing) keeps them. Used if it exists.
+SIGN_ID="-"
+if security find-identity -p codesigning 2>/dev/null | grep -q '"Echo Local Signing"'; then
+    SIGN_ID="Echo Local Signing"
+fi
+
 # Build a .app bundle at $BIN_DIR/<name>.app from <name>.swift. Builds straight
 # into the destination on purpose: swiftc ad-hoc signs the binary it writes, and
 # copying it afterwards is what leaves the signature stale.
@@ -25,7 +34,7 @@ build_app() {
     printf '%s' "$plist" > "$app/Contents/Info.plist"
     swiftc -O -module-name "$name" "$name.swift" -o "$app/Contents/MacOS/$name"
     xattr -cr "$app" 2>/dev/null || true
-    codesign --force --deep --sign - "$app" 2>/dev/null || true
+    codesign --force --deep --sign "$SIGN_ID" "$app" 2>/dev/null || true
     if ! codesign -v --strict "$app" 2>/dev/null; then
         echo "  WARNING: $name.app is not validly signed; it may be killed at launch"
     fi
@@ -59,6 +68,16 @@ if [ ! -f .env ]; then
     fi
 fi
 
+# The recorder is not started from the repo, so it gets its own copies of the keys.
+if [ -f .env ]; then
+    for pair in OPENAI_API_KEY:openai_key INWORLD_API_KEY:inworld_key; do
+        value="$(sed -n "s/^${pair%%:*}=//p" .env | tail -1 | tr -d "\"' ")"
+        if [ -n "$value" ]; then
+            (umask 077; printf '%s\n' "$value" > "$HOME/Library/Application Support/Echo/${pair##*:}")
+        fi
+    done
+fi
+
 # ── 3. Build record_realtime.app ─────────────────────────────────────────────
 # This is the recorder AI Dictate actually uses. It streams mic audio to the
 # OpenAI realtime endpoint during the hold, so the transcript is ready almost as
@@ -76,6 +95,7 @@ build_app record_realtime '<?xml version="1.0" encoding="UTF-8"?>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSUIElement</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Streaming your voice for realtime AI dictation.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Muting other apps while you talk to Claude. Their sound is not recorded.</string>
     <key>NSAppSleepDisabled</key><true/>
 </dict>
 </plist>'
@@ -137,7 +157,7 @@ codesign --force --sign - "$BIN_DIR/lang_toggle" 2>/dev/null || true
 swiftc -O pcm_play.swift -o pcm_play
 
 # ── 6. Make scripts executable ───────────────────────────────────────────────
-chmod +x rewrite_selection.sh rewrite.py dictate.py speak.py paste_last.py install.sh
+chmod +x rewrite_selection.sh rewrite.py dictate.py speak.py paste_last.py talk.py mac_tools.py install.sh
 
 # ── 7. Install AI Rewrite Quick Action ───────────────────────────────────────
 echo "Installing AI Rewrite Quick Action…"
@@ -316,6 +336,8 @@ Verify with:
    • tap Globe with text selected → it gets rewritten
    • hold Globe, speak, release   → caption appears, transcript pasted
    • Cmd+Globe with text selected → Russian audio plays
+   • Globe+C, ask something aloud → Claude answers aloud (needs the claude
+     command installed and signed in: run `claude` once)
 
 Logs: ~/Documents/context-helper/rewrite.log   (all three tools)
       /tmp/record_realtime.log                 (the recorder daemon)

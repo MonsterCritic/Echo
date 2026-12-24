@@ -12,6 +12,15 @@
 //                       shortcut of the "AI Rewrite Global" service
 //   Globe + Space       switch the dictation language
 //   Cmd + Globe         speak the selection
+//   Globe + C           start a spoken conversation with Claude; the next press
+//                       of Globe ends it. macOS uses Globe + C for Control
+//                       Center; it never sees this C
+//
+// A mouse button can stand in for Globe in all of these. Its number (5 is
+// usually a side button) goes in ~/Library/Application Support/Echo/mouse_button.
+// It is read from the mouse itself, because mouse software such as SteerMouse
+// takes extra buttons before an event tap sees them; that software should have the
+// button set to do nothing, or its own action happens as well.
 //
 // The tap is an active one (it swallows Space while Globe is down, and Globe
 // itself), so it needs Accessibility. Children it starts — dictate.py, the paste
@@ -20,6 +29,7 @@
 
 import Cocoa
 import ApplicationServices
+import IOKit.hid
 
 let logPath = "/tmp/globe_listener.log"
 func log(_ s: String) {
@@ -91,13 +101,81 @@ func speak() { sh("/usr/bin/python3 \(q(repo + "/speak.py"))") }
 // ── The key ──────────────────────────────────────────────────────────────────
 let kVKFunction: Int64 = 63
 let kVKSpace: Int64 = 49
+let kVKC: Int64 = 8
+let talkFlag = "/tmp/rewrite_talk"      // read by the recorder and dictate.py
+// Only right after Globe goes down: later, C would throw away a dictation that is
+// already being spoken.
+let talkWindowSeconds = 2.5
+let conversationFile = "/tmp/rewrite_conversation"         // exists while one is on
+let conversationEnd = "/tmp/rewrite_conversation_end"
+var endingConversation = false
 
 var globeDown = false
 var downAt = Date()
 var alone = true
 var speakMode = false
 var swallowSpaceUp = false
+var swallowCUp = false
 var tap: CFMachPort?
+
+/// Globe, or the mouse button standing in for it. Whichever went down first owns
+/// the press; the other is ignored until it is up.
+enum Source: String { case globe = "Globe", mouse = "Mouse button" }
+var source = Source.globe
+
+func pressed(_ from: Source, command: Bool) {
+    guard !globeDown else { return }
+    globeDown = true
+    source = from
+    downAt = Date()
+    alone = true
+    speakMode = command
+    if FileManager.default.fileExists(atPath: conversationFile) {
+        // This press only ends the conversation: no dictation, no rewrite.
+        endingConversation = true
+        FileManager.default.createFile(atPath: conversationEnd, contents: Data())
+        log("\(from.rawValue) → end the conversation")
+        return
+    }
+    if speakMode { speak(); log("Cmd+\(from.rawValue) → speak") }
+    else { startDictation(); log("\(from.rawValue) down → dictation start") }
+}
+
+func released(_ from: Source) {
+    guard globeDown, source == from else { return }
+    globeDown = false
+    if endingConversation { endingConversation = false; return }
+    if speakMode { return }
+    endDictation()
+    let held = -downAt.timeIntervalSinceNow
+    if alone && held < tapMaxSeconds { rewrite(); log(String(format: "\(from.rawValue) tap (%.2fs) → rewrite", held)) }
+    else { log(String(format: "\(from.rawValue) up after %.2fs", held)) }
+}
+
+// ── The mouse button ─────────────────────────────────────────────────────────
+let mouseButton: Int? = {
+    let raw = try? String(contentsOfFile: support + "/mouse_button", encoding: .utf8)
+    guard let n = Int((raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)), n >= 3 else { return nil }
+    return n                                  // never left or right
+}()
+var hid: IOHIDManager?
+
+func watchMouse(_ button: Int) {
+    let m = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    IOHIDManagerSetDeviceMatching(m, [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 2] as CFDictionary)
+    IOHIDManagerSetInputValueMatching(m, [kIOHIDElementUsagePageKey: 9, kIOHIDElementUsageKey: button] as CFDictionary)
+    IOHIDManagerRegisterInputValueCallback(m, { _, _, _, value in
+        if IOHIDValueGetIntegerValue(value) != 0 {
+            pressed(.mouse, command: CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand))
+        } else { released(.mouse) }
+    }, nil)
+    // Unplugged, or its battery died, while held: that is a release.
+    IOHIDManagerRegisterDeviceRemovalCallback(m, { _, _, _, _ in released(.mouse) }, nil)
+    IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    let r = IOHIDManagerOpen(m, 0)
+    hid = m
+    log(r == 0 ? "mouse button \(button) works as Globe" : String(format: "mouse button: cannot read the mouse (0x%x)", r))
+}
 
 func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -108,25 +186,16 @@ func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
     let code = event.getIntegerValueField(.keyboardEventKeycode)
 
     if type == .flagsChanged && code == kVKFunction {
-        let down = event.flags.contains(.maskSecondaryFn)
-        if down && !globeDown {
-            globeDown = true
-            downAt = Date()
-            alone = true
-            speakMode = event.flags.contains(.maskCommand)
-            if speakMode { speak(); log("Cmd+Globe → speak") }
-            else { startDictation(); log("Globe down → dictation start") }
-        } else if !down && globeDown {
-            globeDown = false
-            if !speakMode {
-                endDictation()
-                let held = -downAt.timeIntervalSinceNow
-                if alone && held < tapMaxSeconds { rewrite(); log(String(format: "Globe tap (%.2fs) → rewrite", held)) }
-                else { log(String(format: "Globe up after %.2fs", held)) }
-            }
-        }
+        if event.flags.contains(.maskSecondaryFn) { pressed(.globe, command: event.flags.contains(.maskCommand)) }
+        else { released(.globe) }
         // Swallowed, as under Karabiner: macOS never sees Globe itself, so its
         // own Globe action (emoji, input source, dictation) does not fire too.
+        return nil
+    }
+    // The stand-in button, when no mouse software takes it: handled from the
+    // mouse, so its usual action (such as Back) must not happen too.
+    if (type == .otherMouseDown || type == .otherMouseUp), let b = mouseButton,
+       event.getIntegerValueField(.mouseEventButtonNumber) == Int64(b - 1) {
         return nil
     }
 
@@ -139,9 +208,25 @@ func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
             swallowSpaceUp = true
             return nil
         }
+        if code == kVKC && !speakMode {
+            if endingConversation { swallowCUp = true; return nil }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                let held = -downAt.timeIntervalSinceNow
+                if held < talkWindowSeconds {
+                    FileManager.default.createFile(atPath: talkFlag, contents: Data())
+                    log("Globe + C → conversation with Claude")
+                } else { log(String(format: "C pressed %.1fs into the hold — ignored", held)) }
+            }
+            swallowCUp = true
+            return nil
+        }
     }
     if type == .keyUp && code == kVKSpace && swallowSpaceUp {
         swallowSpaceUp = false
+        return nil
+    }
+    if type == .keyUp && code == kVKC && swallowCUp {
+        swallowCUp = false
         return nil
     }
     // A click while held also means it was not a tap.
@@ -152,7 +237,7 @@ func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
 }
 
 func installTap() -> Bool {
-    let types: [CGEventType] = [.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+    let types: [CGEventType] = [.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .otherMouseUp]
     let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
     guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                                     options: .defaultTap, eventsOfInterest: mask,
@@ -179,6 +264,17 @@ if FileManager.default.isReadableFile(atPath: repo + "/dictate.py"),
 } else {
     log("repo NOT readable — dictate.py will fail to start; allow folder access for Echo Globe")
 }
+
+// The recorder asks for the conversation process here rather than starting it
+// itself: what this app starts may type into other apps, and read the repo.
+let talkStart = "/tmp/rewrite_talk_start"
+Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
+    guard unlink(talkStart) == 0 else { return }
+    sh("cd \(q(repo)) && /usr/bin/python3 -c 'import talk; talk.start()'")
+    log("conversation process asked for")
+}
+
+if let b = mouseButton { watchMouse(b) }
 
 if !installTap() {
     log("no event tap — asking for Accessibility")
