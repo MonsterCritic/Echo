@@ -16,8 +16,10 @@
 //                       of Globe ends it. macOS uses Globe + C for Control
 //                       Center; it never sees this C
 //
-// A mouse button can stand in for Globe in all of these. Its number (5 is
+// A mouse button can stand in for Globe when it is held. Its number (5 is
 // usually a side button) goes in ~/Library/Application Support/Echo/mouse_button.
+// A click with it is not Echo's: in Chrome it goes back a page, elsewhere it only
+// ends a conversation, if one is on.
 // It is read from the mouse itself, because mouse software such as SteerMouse
 // takes extra buttons before an event tap sees them; that software should have the
 // button set to do nothing, or its own action happens as well.
@@ -148,7 +150,7 @@ func released(_ from: Source) {
     if speakMode { return }
     endDictation()
     let held = -downAt.timeIntervalSinceNow
-    if alone && held < tapMaxSeconds { rewrite(); log(String(format: "\(from.rawValue) tap (%.2fs) → rewrite", held)) }
+    if from == .globe && alone && held < tapMaxSeconds { rewrite(); log(String(format: "\(from.rawValue) tap (%.2fs) → rewrite", held)) }
     else { log(String(format: "\(from.rawValue) up after %.2fs", held)) }
 }
 
@@ -160,21 +162,62 @@ let mouseButton: Int? = {
 }()
 var hid: IOHIDManager?
 
+/// Shorter than this is a click. Nothing is started before it is over, so a click
+/// does not open the microphone; the recorder has the last 0.4s from before the
+/// start when the microphone is kept ready.
+let clickSeconds = 0.2
+var mouseWait: Timer?
+
+func mouseDown(command: Bool) {
+    mouseWait?.invalidate(); mouseWait = nil
+    if command { pressed(.mouse, command: true); return }
+    let t = Timer(timeInterval: clickSeconds, repeats: false) { _ in
+        mouseWait = nil
+        pressed(.mouse, command: false)
+    }
+    mouseWait = t
+    RunLoop.main.add(t, forMode: .common)
+}
+
+func mouseUp() {
+    guard let t = mouseWait else { released(.mouse); return }
+    t.invalidate(); mouseWait = nil
+    guard !globeDown else { return }
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
+        goBack()
+        log("Mouse button click → back in Chrome")
+    } else if FileManager.default.fileExists(atPath: conversationFile) {
+        FileManager.default.createFile(atPath: conversationEnd, contents: Data())
+        log("Mouse button click → end the conversation")
+    }
+}
+
+/// Cmd+[
+func goBack() {
+    let src = CGEventSource(stateID: .hidSystemState)
+    for (key, down) in [(0x37, true), (0x21, true), (0x21, false), (0x37, false)] as [(CGKeyCode, Bool)] {
+        let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: down)
+        e?.flags = key == 0x37 && !down ? [] : .maskCommand
+        e?.post(tap: .cghidEventTap)
+        usleep(8_000)
+    }
+}
+
 func watchMouse(_ button: Int) {
     let m = IOHIDManagerCreate(kCFAllocatorDefault, 0)
     IOHIDManagerSetDeviceMatching(m, [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 2] as CFDictionary)
     IOHIDManagerSetInputValueMatching(m, [kIOHIDElementUsagePageKey: 9, kIOHIDElementUsageKey: button] as CFDictionary)
     IOHIDManagerRegisterInputValueCallback(m, { _, _, _, value in
         if IOHIDValueGetIntegerValue(value) != 0 {
-            pressed(.mouse, command: CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand))
-        } else { released(.mouse) }
+            mouseDown(command: CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand))
+        } else { mouseUp() }
     }, nil)
     // Unplugged, or its battery died, while held: that is a release.
-    IOHIDManagerRegisterDeviceRemovalCallback(m, { _, _, _, _ in released(.mouse) }, nil)
+    IOHIDManagerRegisterDeviceRemovalCallback(m, { _, _, _, _ in mouseWait?.invalidate(); mouseWait = nil; released(.mouse) }, nil)
     IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     let r = IOHIDManagerOpen(m, 0)
     hid = m
-    log(r == 0 ? "mouse button \(button) works as Globe" : String(format: "mouse button: cannot read the mouse (0x%x)", r))
+    log(r == 0 ? "mouse button \(button) works as Globe when held" : String(format: "mouse button: cannot read the mouse (0x%x)", r))
 }
 
 func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {

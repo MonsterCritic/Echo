@@ -111,6 +111,18 @@ Bind it if you find a chord you don't use, by adding a rule to
 }
 ```
 
+### 🖱️ A mouse button as Globe
+Put a button number in `~/Library/Application Support/Echo/mouse_button` (5 is
+usually a side button) and restart the Globe listener. **Hold** it to dictate, as
+with Globe. A **quick click** (under 0.2s) goes back a page in Chrome; in other
+apps it only ends a conversation with Claude, if one is on. If mouse software such
+as SteerMouse handles that button, set it to do nothing there.
+
+### 🗑️ Clearing the caption
+The bucket in the dictation caption crosses out everything said so far and turns
+into an undo icon. The text stays in view until you speak again, and undo stays
+for 5 seconds after that. Text left crossed out is not inserted.
+
 ### 📋 History menubar
 A small menubar app (`history_menubar.app`). Click the waveform icon — either
 mouse button — for:

@@ -131,6 +131,12 @@ enum HUDIcon {
     <path d="M12 4L4 12" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
     """)
 
+    static let undo = load("""
+    <path d="M5 12V8" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M1 8L5 12L9 8" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M10 13C12.761 13 15 10.761 15 8C15 5.239 12.761 3 10 3C7.239 3 5 5.239 5 8" stroke="#333333" stroke-width="2" stroke-miterlimit="10" stroke-linecap="round" stroke-linejoin="round"/>
+    """)
+
     private static func load(_ paths: String) -> NSImage? {
         let svg = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" "
                 + "xmlns=\"http://www.w3.org/2000/svg\">\(paths)</svg>"
@@ -189,6 +195,11 @@ final class HUDIconButton: HUDControl {
         toolTip = tip
     }
     required init?(coder: NSCoder) { fatalError() }
+    func become(_ image: NSImage?, tip: String) {
+        guard iv.image !== image else { return }
+        iv.image = image
+        toolTip = tip
+    }
     override func hoverChanged() { iv.contentTintColor = hovering ? .labelColor : .secondaryLabelColor }
     override func layout() { super.layout(); iv.frame = bounds }
 }
@@ -304,7 +315,12 @@ final class HUDControls: NSView {
     static let width: CGFloat = 176
     let language = HUDLanguageSwitch(frame: .zero)
     let autoSend = HUDAutoSend(frame: .zero)
-    let clear = HUDIconButton(HUDIcon.trash, tip: "Clear the text so far and keep recording")
+    static let clearTip = "Clear the text so far and keep recording"
+    let clear = HUDIconButton(HUDIcon.trash, tip: HUDControls.clearTip)
+    /// The bucket, or the way back from it.
+    func offerUndo(_ on: Bool) {
+        clear.become(on ? HUDIcon.undo : HUDIcon.trash, tip: on ? "Bring the cleared text back" : Self.clearTip)
+    }
     let cancel = HUDIconButton(HUDIcon.cross, tip: "Cancel this dictation. Nothing will be pasted")
     let mic = HUDMicHint(frame: .zero)
 
@@ -538,6 +554,30 @@ final class WordCuts {
         for i in range where cut.indices.contains(i) { cut[i] = on ? Self.now() : nil }
     }
 
+    /// Cross out all of `text`, or bring all of it back. `rest` follows it and
+    /// stays as it is. Crossed out this way it stays in the caption until `letGo`.
+    func setAll(_ on: Bool, in text: String, before rest: String = "") {
+        lock.lock(); defer { lock.unlock() }
+        rebase(joined(text, rest))
+        for i in 0..<Self.split(text).count { cut[i] = on ? .infinity : nil }
+    }
+    /// What `setAll` crossed out leaves the caption now.
+    func letGo() {
+        lock.lock(); defer { lock.unlock() }
+        for i in cut.indices where cut[i] == .infinity { cut[i] = Self.now() - Self.linger }
+    }
+
+    /// All of `old` was crossed out, and now reads `new`: words that were not in
+    /// it yet are crossed out as well.
+    func grow(from old: String, to new: String, before rest: String) {
+        lock.lock(); defer { lock.unlock() }
+        rebase(joined(old, rest))
+        let now = joined(new, rest), count = Self.split(new).count
+        let before = cut.prefix(Self.split(old).count).compactMap { $0 }.first, kept = Set(Self.carry(words, cut, to: Self.split(now)).map.compactMap { $0 })
+        rebase(now)
+        for i in 0..<count where !kept.contains(i) { cut[i] = before ?? Self.now() }
+    }
+
     /// `text` without the crossed-out words and with their replacements. A
     /// sentence that loses its last word keeps its full stop.
     func apply(to text: String) -> (text: String, removed: Int) {
@@ -627,8 +667,40 @@ func continueLastDelivery() -> Bool {
 }
 
 func currentCarried() -> Delivery? { deliveryLock.lock(); defer { deliveryLock.unlock() }; return carried }
-/// Cleared or cancelled: the earlier words go too.
+/// Cancelled: the earlier words go too.
 func dropCarried() { deliveryLock.lock(); carried = nil; deliveryLock.unlock() }
+
+/// What the bucket cleared. It stays in front of what is said afterwards as text
+/// carried over, all of it crossed out, so bringing it back is only a matter of
+/// removing the line. It stays in sight until the speaker goes on. Belongs to one hold: a new one has other cuts.
+final class Cleared {
+    static let offered: TimeInterval = 5     // undo is there this long after they went on
+    let delivery: Delivery, cuts: WordCuts
+    private(set) var wentOn: Date?
+    private(set) var undone = false
+    init(_ draft: String, _ cuts: WordCuts) { delivery = Delivery(draft); self.cuts = cuts }
+
+    var current: Bool { !undone && currentCarried() === delivery && wordCuts === cuts }
+    func carry() { deliveryLock.lock(); carried = delivery; deliveryLock.unlock() }
+    /// The last words were still being transcribed when it was cleared.
+    func settle(_ text: String?) {
+        let rest = saidText()
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        if let text = text, !text.isEmpty, text != delivery.text {
+            if !undone { cuts.grow(from: delivery.text, to: text, before: rest) }
+            delivery.text = text
+        }
+        delivery.final = true
+    }
+    /// New words came.
+    func goOn() { wentOn = Date(); cuts.letGo() }
+    func undo() {
+        let rest = saidText()
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        undone = true
+        cuts.setAll(false, in: delivery.text, before: rest)
+    }
+}
 
 func carriedText(_ d: Delivery?) -> String {
     deliveryLock.lock(); defer { deliveryLock.unlock() }
@@ -1052,13 +1124,47 @@ final class LiveHUD {
     /// Update the column immediately, rather than waiting for the next tick.
     func refreshNow() { DispatchQueue.main.async { self.refreshBadge() } }
 
-    /// Discard what has been transcribed so far, without stopping the recording.
+    private var cleared: Cleared?
+
+    /// The bucket: cross out everything said so far, without stopping the
+    /// recording. Clicked again while it offers that, bring it back.
     func clearTranscript() {
+        if undoOffered(), let c = cleared {
+            c.undo()
+            cleared = nil
+            log("caption: cleared text brought back")
+            refreshCaption()
+            refreshBadge()
+            return
+        }
         replacer.end()
-        wordCuts.reset()
-        dropCarried()
-        session?.clearSoFar()
+        // What was already crossed out or replaced is settled by this: bringing
+        // the text back brings back what was to be inserted.
+        let cuts = wordCuts, before = currentCarried(), main = session
+        let draft = cuts.apply(to: captionText()).text
+        newWordCuts()
+        let c = Cleared(draft, wordCuts)
+        c.cuts.setAll(true, in: draft)
+        main?.clearSoFar()
         previewSession?.clearSoFar()
+        c.carry()
+        cleared = c
+        refreshCaption()
+        refreshBadge()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let exact = main?.clearedText(waiting: 1.5)
+            cuts.waitForPatches(seconds: 2)
+            waitUntilFinal(before, seconds: 2)
+            c.settle(exact.map { cuts.apply(to: joined(carriedText(before), $0)).text })
+            refreshCaption()
+        }
+    }
+
+    /// Until something new is said, and a few seconds longer.
+    private func undoOffered() -> Bool {
+        guard let c = cleared, c.current, !carriedText(c.delivery).isEmpty else { return false }
+        guard let wentOn = c.wentOn else { return true }
+        return -wentOn.timeIntervalSinceNow < Cleared.offered || shown.allSatisfy { $0.cut || $0.placeholder }
     }
 
     private static let languagePath =
@@ -1103,6 +1209,7 @@ final class LiveHUD {
     private func refreshBadge() {
         controls?.language.selected = currentLanguage()
         controls?.autoSend.isOn = autoSendOn()
+        controls?.offerUndo(undoOffered())
 
         // Published by the recorder when it opens the device, so this is the mic
         // actually in use rather than the one that was asked for. Deliberately a
@@ -1478,6 +1585,10 @@ final class LiveHUD {
         if errorText != nil || dot { return }
 
         shownText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let c = cleared, c.current, c.wentOn == nil, saidText().contains(where: { $0.isLetter || $0.isNumber }) {
+            c.goOn()
+            DispatchQueue.main.asyncAfter(deadline: .now() + Cleared.offered + 0.05) { refreshCaption() }
+        }
         shown = wordCuts.compose(shownText).filter { !$0.hidden }
         let t = WordCuts.text(shown)
         var display = t
@@ -1496,6 +1607,7 @@ final class LiveHUD {
             display = lo >= chars.count ? String(chars.suffix(40))
                                         : "…" + String(chars[lo...])
         }
+        controls?.offerUndo(undoOffered())
         label.added = shown.map { $0.added }
         label.show(t, display: display, cut: shown.map { $0.cut })
 
@@ -1699,6 +1811,7 @@ final class RealtimeSession {
     // transcriptions are still in flight and will arrive afterwards; without this
     // they would append themselves back into a transcript that was just emptied.
     private var discardThrough = 0
+    private var binned: String? = nil        // …their text all the same, for undo
     // CLEAR used to only empty the text. But nothing is committed until release
     // — there is no server VAD on this model — so the whole hold was one
     // utterance, and the speech before CLEAR came back inside the final
@@ -1861,6 +1974,7 @@ final class RealtimeSession {
         guard onInworld, !closed else { lock.unlock(); return }
         let old = ws
         rescue = inworldText()
+        if completedCount < discardThrough { binned = nil }      // it is not transcribed again
         onInworld = false; fellBack = true; configured = false
         pending = kept; kept = []
         transcript = ""; deltaText = ""; partial = ""; breaks = []; lastDeltaAt = nil
@@ -1908,6 +2022,7 @@ final class RealtimeSession {
             if !cleared { partial = text }
         } else {
             if !cleared, !text.isEmpty { transcript += transcript.isEmpty ? text : " " + text }
+            if cleared { bin(text) }
             partial = ""
             if completedCount < committedCount {
                 // Let go right at 30s? Then this may be the turn it closed by
@@ -1944,6 +2059,25 @@ final class RealtimeSession {
         }
         refreshCaption()
     }
+    /// What the last clear threw away, once all of it is transcribed; nil if that
+    /// did not come in time.
+    func clearedText(waiting seconds: Double) -> String? {
+        let deadline = Date().addingTimeInterval(seconds)
+        // Its commit is confirmed by the server a moment later (OpenAI).
+        usleep(100_000)
+        while Date() < deadline {
+            lock.lock()
+            let done = completedCount >= discardThrough && !discardNextCommit, t = binned
+            lock.unlock()
+            if t == nil { return nil }
+            if done { return t }
+            usleep(20_000)
+        }
+        return nil
+    }
+    private func bin(_ text: String) {       // with the lock held
+        if let b = binned, !text.isEmpty { binned = b.isEmpty ? text : b + " " + text }
+    }
     func idleSeconds() -> TimeInterval { -lastActivity.timeIntervalSinceNow }
 
     /// The text to hand off: the server's completed transcription, or the
@@ -1959,6 +2093,7 @@ final class RealtimeSession {
     /// audio stream, so speech continues to arrive without a gap.
     func clearSoFar() {
         lock.lock()
+        binned = transcript
         transcript = ""
         deltaText = ""
         lastDeltaAt = nil
@@ -2094,6 +2229,7 @@ final class RealtimeSession {
             if !seg.isEmpty && !stale {
                 transcript += transcript.isEmpty ? seg : " " + seg
             }
+            if stale { bin(seg) }
             lastActivity = Date()
             let (c, d) = (committedCount, completedCount)
             lock.unlock()
@@ -3001,10 +3137,11 @@ var captionFromPreview = false
 func refreshCaption() { LiveHUD.shared.update(captionText()) }
 
 /// Everything this dictation holds: what it continues, then what is being said.
-func captionText() -> String {
+func captionText() -> String { joined(carriedText(currentCarried()), saidText()) }
+/// What is being said, without what was carried over.
+func saidText() -> String {
     let main = session?.textsNow().delta ?? ""
-    let said = captionFromPreview ? ahead(main, previewSession?.textsNow().delta ?? "") : main
-    return joined(carriedText(currentCarried()), said)
+    return captionFromPreview ? ahead(main, previewSession?.textsNow().delta ?? "") : main
 }
 /// The accurate words so far, then the fast ones beyond them.
 func ahead(_ main: String, _ fast: String) -> String {
