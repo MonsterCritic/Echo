@@ -1189,8 +1189,8 @@ final class LiveHUD {
         DispatchQueue.main.async { self.refreshBadge() }
     }
 
-    /// "on" or "off"; dictate.py reads it when the text is ready. Stays as set
-    /// until clicked again, unlike the language.
+    /// "on" or "off"; dictate.py reads it when the text is ready. Off is for one
+    /// dictation: the next one starts with it on again.
     private static let autoSendPath =
         NSString(string: "~/Library/Application Support/Echo/auto_send").expandingTildeInPath
 
@@ -1199,9 +1199,13 @@ final class LiveHUD {
             .trimmingCharacters(in: .whitespacesAndNewlines) == "on"
     }
 
+    static func setAutoSend(_ on: Bool) {
+        try? (on ? "on\n" : "off\n").write(toFile: autoSendPath, atomically: true, encoding: .utf8)
+    }
+
     func toggleAutoSend() {
         let on = !autoSendOn()
-        try? (on ? "on\n" : "off\n").write(toFile: Self.autoSendPath, atomically: true, encoding: .utf8)
+        Self.setAutoSend(on)
         log("caption: auto send \(on ? "on" : "off")")
         refreshBadge()
     }
@@ -1710,6 +1714,72 @@ func transcribeDelay() -> String {
     return RealtimeSession.validDelays.contains(v) ? v : RealtimeSession.defaultDelay
 }
 
+/// Leave out the sounds of thinking: "um", "uh", "э-э", "мм". hesitation.py does
+/// the same to the translation, so keep the two alike.
+///
+/// Kept: words that mean something ("mm-hmm", "uh-huh", "ага", "а"), units
+/// ("10 mm"), abbreviations ("UM"), and a sound in quotes, which is being talked
+/// about.
+enum Hesitation {
+    private static func whole(_ p: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: "^(?:" + p + ")$", options: .caseInsensitive)
+    }
+    private static let sound = whole("u+h+m*|u+m+|e+rm+|e+r|e+h|h+m+|m{2,}"
+        + "|э+(?:-э+)*(?:-?[мх]*м)?|[мхг]м+|м{2,}|м+(?:-м+)+|а{3,}|а+(?:-а+)+|ы{2,}")
+    private static let unit = whole("mm|мм")
+    /// "ten mm", "в мм": the unit, not the sound.
+    private static let counted = whole(".*\\d|в|in|per|сколько|несколько|few|"
+        + "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thir|fif|twen|for|hundred|"
+        + "од[ин]|дв[аеу]|тр[ие]|четыр|пят|шест|сем|вос[еь]м|девя|деся|сорок|сто$|полтор).*")
+    private static let letter = whole("букв\\w*|letter")
+    private static func fits(_ r: NSRegularExpression, _ s: String) -> Bool {
+        r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+    private static let dashes = "—–-", ends = ".!?…"
+
+    static func removed(from text: String) -> String {
+        var out: [(gap: String, word: String)] = []
+        var space = "", capital = false      // left behind by a sound that was dropped
+        var rest = Substring(text)
+        while true {
+            var gap = String(rest.prefix { $0.isWhitespace })
+            rest = rest.dropFirst(gap.count)
+            var token = String(rest.prefix { !$0.isWhitespace })
+            if token.isEmpty { break }
+            rest = rest.dropFirst(token.count)
+
+            let core = token.drop { (dashes + "…").contains($0) }
+            var body = core
+            while let c = body.last, (",;:" + ends + dashes).contains(c) { body.removeLast() }
+            let tail = core.dropFirst(body.count), word = String(body)
+            let before = out.last?.word ?? ""
+            let bare = before.trimmingCharacters(in: CharacterSet(charactersIn: ",;:\"'«»()" + ends + dashes))
+            var isSound = !word.isEmpty && (fits(sound, word)
+                || (word.lowercased() == "ah" && (tail.first == "," || tail.first == "…")))
+            if isSound, word.count > 1, word == word.uppercased() { isSound = false }
+            if isSound, fits(unit, word), fits(counted, bare) { isSound = false }
+            if isSound, fits(letter, bare) { isSound = false }
+            if isSound {
+                if gap.contains("\n"), !space.contains("\n") { space = gap }
+                let ended = before.last.map { ends.contains($0) } ?? true
+                if ended, word.first!.isUppercase { capital = true }
+                // Its full stop ends the words before it.
+                let end = tail.trimmingCharacters(in: CharacterSet(charactersIn: "…,;:" + dashes))
+                if let e = end.first, end != "...", !before.isEmpty, !ended {
+                    var b = before
+                    while let c = b.last, (",;:" + dashes).contains(c) { b.removeLast() }
+                    out[out.count - 1].word = b + String(e)
+                }
+                continue
+            }
+            if !space.isEmpty { gap = space; space = "" }
+            if capital { token = token.prefix(1).uppercased() + token.dropFirst(); capital = false }
+            out.append((out.isEmpty ? "" : gap, token))
+        }
+        return out.map { $0.gap + $0.word }.joined()
+    }
+}
+
 // ── Realtime WebSocket session ───────────────────────────────────────────────
 /// Inworld does the listening (0.13s to the final text against ~0.5s, at a tenth
 /// of the price). OpenAI is the backup: the sound of an utterance is kept until
@@ -2070,7 +2140,7 @@ final class RealtimeSession {
             let done = completedCount >= discardThrough && !discardNextCommit, t = binned
             lock.unlock()
             if t == nil { return nil }
-            if done { return t }
+            if done { return t.map { Hesitation.removed(from: $0) } }
             usleep(20_000)
         }
         return nil
@@ -2125,7 +2195,8 @@ final class RealtimeSession {
         refreshCaption()
     }
 
-    func finalText() -> String {
+    func finalText() -> String { Hesitation.removed(from: heardText()) }
+    private func heardText() -> String {
         lock.lock(); defer { lock.unlock() }
         if onInworld { return inworldText() }
         let t = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2140,8 +2211,8 @@ final class RealtimeSession {
     /// against what waiting for the authoritative transcript actually bought.
     func textsNow() -> (completed: String, delta: String) {
         lock.lock(); defer { lock.unlock() }
-        return (transcript.trimmingCharacters(in: .whitespacesAndNewlines),
-                (deltaText.count < rescue.count ? rescue : deltaText).trimmingCharacters(in: .whitespacesAndNewlines))
+        return (Hesitation.removed(from: transcript),
+                Hesitation.removed(from: deltaText.count < rescue.count ? rescue : deltaText))
     }
 
     /// True once every committed utterance has come back transcribed.
@@ -3386,6 +3457,7 @@ func startRecording() {
     // Before the files below are removed: this is what stops the previous
     // release from writing them again.
     if continueLastDelivery() { log("hold: continuing the previous dictation — it was not inserted yet") }
+    else { LiveHUD.setAutoSend(true) }       // a continued one keeps what was chosen for it
     try? FileManager.default.removeItem(atPath: readyFlag)
     try? FileManager.default.removeItem(atPath: transcriptPath)
     try? FileManager.default.removeItem(atPath: provisionalPath)

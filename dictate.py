@@ -22,6 +22,7 @@ import urllib.error
 from datetime import datetime
 
 import talk
+from hesitation import without_hesitation
 
 SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH  = os.path.join(SCRIPT_DIR, ".env")
@@ -440,6 +441,11 @@ def looks_untranslated(text: str) -> bool:
 
 
 def prettify(text: str, api_key: str, force_english: bool = False) -> str:
+    """The text to insert, without any "um" that got this far."""
+    return without_hesitation(_prettify(text, api_key, force_english))
+
+
+def _prettify(text: str, api_key: str, force_english: bool = False) -> str:
     """OpenAI: translate to English if needed, then prettify.
 
     Verified afterwards rather than trusted. Across 167 logged dictations the
@@ -682,7 +688,8 @@ def field_paste_enabled() -> bool:
 
 # Auto send, switched from the caption: once the text is ready, paste it into the
 # field the dictation started in and press Return. Read at delivery, so it can be
-# switched on or off any time up to release.
+# switched on or off any time up to release. The recorder switches it back on when
+# the next dictation starts.
 AUTO_SEND_FILE = os.path.expanduser("~/Library/Application Support/Echo/auto_send")
 
 
@@ -1219,6 +1226,9 @@ def _delayed_restore(saved: str, clean: str):
 def _finish_dictation(raw: str, clean: str, t0: float, may_send: bool = True):
     """Shared tail for both recorder paths: record history, then paste `clean`
     into the app that was frontmost when the hold started."""
+    # Read before claiming: once this dictation is claimed, a new hold is a new
+    # one, and switches auto send back on.
+    send = may_send and auto_send_enabled()
     if not claim_delivery():
         return
 
@@ -1236,7 +1246,7 @@ def _finish_dictation(raw: str, clean: str, t0: float, may_send: bool = True):
     # This dictation is the one that gets delivered now.
     cancel_pending_insert()
 
-    if may_send and auto_send_enabled():
+    if send:
         saved = read_clipboard()
         write_clipboard(clean)
         outcome = auto_send(t0)
@@ -1677,7 +1687,7 @@ def process_dictation(t0: float, early: EarlyTranslation | None = None, command:
         log(f"Transcribing+translating…  [+{time.monotonic()-t0:.2f}s]")
         try:
             # Fast path: one call that transcribes + translates to English.
-            clean = translate_audio(AUDIO_PATH, openai_key)
+            clean = without_hesitation(translate_audio(AUDIO_PATH, openai_key))
             raw = clean   # single call: the translation IS the final text
         except Exception as e:
             # The translations endpoint occasionally returns a transient 404

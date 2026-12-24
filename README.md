@@ -123,6 +123,16 @@ The bucket in the dictation caption crosses out everything said so far and turns
 into an undo icon. The text stays in view until you speak again, and undo stays
 for 5 seconds after that. Text left crossed out is not inserted.
 
+### 📨 Auto send
+Every recording starts with Auto send on: the text is inserted and Return is
+pressed. Switching it off in the caption is for that dictation only.
+
+### 🤐 No "um" in the text
+Sounds of hesitation ("um", "uh", "э-э", "мм") are left out of the caption and of
+the inserted text. "Mm-hmm" and "uh-huh" stay, and so do units ("10 mm") and a
+sound in quotes. The rules are in `hesitation.py` and, for the caption, in
+`Hesitation` in `record_realtime.swift`.
+
 ### 📋 History menubar
 A small menubar app (`history_menubar.app`). Click the waveform icon — either
 mouse button — for:
@@ -309,6 +319,7 @@ If a tool misfires, check `~/Documents/context-helper/rewrite.log` — every act
 | `mac_tools.py` | What Claude may do on the Mac during a conversation (MCP server) |
 | `typing_mode.py` | Typing mode: speech straight into a text field |
 | `voice.py` | Reading aloud: Inworld, with OpenAI as the backup |
+| `hesitation.py` | Leaves "um", "uh" and the like out of the text |
 | `globe_listener.swift` | Watches the Globe key, and a mouse button standing in for it |
 | `record_realtime.swift` | Streaming recorder daemon — live caption + realtime transcription (auto-started at login) |
 | `record.swift` | Legacy m4a recorder, still built as a revert path; not auto-started |
