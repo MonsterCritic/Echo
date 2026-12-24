@@ -336,6 +336,10 @@ final class HUDControls: NSView {
 ///
 /// Words spoken in place of crossed-out ones (Patch) hang on the word they come
 /// after, and move with it in the same way.
+///
+/// Crossed-out words leave the caption: at once when words spoken in their place
+/// are there to stand in for them, otherwise after `linger` seconds, in which a
+/// click brings them back.
 final class WordCuts {
     /// One word as the caption shows it.
     struct Piece {
@@ -347,11 +351,14 @@ final class WordCuts {
         let owner: WordCuts                  // whose word `index` of `text` this is
         let index: Int
         let text: String
+        var hidden = false                   // crossed out and gone from the caption
     }
+    static let linger: TimeInterval = 1.5
+    static var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }     // tests set it
     private struct Word { let range: Range<String.Index>; let key: String; let raw: String }
     private let lock = NSLock()
     private var words: [Word] = []          // the caption when it was last clicked
-    private var cut: [Bool] = []
+    private var cut: [TimeInterval?] = []    // when each word was crossed out, if it is
     private var patches: [(after: Int, patch: Patch)] = []
 
     private static func split(_ t: String) -> [Word] {
@@ -379,8 +386,8 @@ final class WordCuts {
     /// cost (edit distance over words); on a tie the earlier place wins, so
     /// repeating a crossed-out word later does not move the cross-out to it.
     /// `map` says where each old word is now, if it still is.
-    private static func carry(_ old: [Word], _ cut: [Bool], to new: [Word]) -> (cut: [Bool], map: [Int?]) {
-        var out = [Bool](repeating: false, count: new.count)
+    private static func carry(_ old: [Word], _ cut: [TimeInterval?], to new: [Word]) -> (cut: [TimeInterval?], map: [Int?]) {
+        var out = [TimeInterval?](repeating: nil, count: new.count)
         var map = [Int?](repeating: nil, count: old.count)
         guard !old.isEmpty else { return (out, map) }
         var p = 0
@@ -413,7 +420,7 @@ final class WordCuts {
             } else {
                 // A word the old text did not have. Inside a crossed-out run it
                 // is one of those words heard as two.
-                out[p + j] = p + i > 0 && cut[p + i - 1] && cut[p + i]
+                out[p + j] = p + i > 0 && cut[p + i] != nil ? cut[p + i - 1] : nil
                 j += 1
             }
         }
@@ -440,25 +447,35 @@ final class WordCuts {
         let now = Self.split(text), c = Self.carry(words, cut, to: now)
         var at: [Int: [Patch]] = [:]
         for (after, patch) in patches { at[Self.moved(after, c.map), default: []].append(patch) }
+        let time = Self.now()
+        var hidden = c.cut.map { $0.map { time - $0 >= Self.linger } ?? false }
+        for (i, those) in at where i >= 0 {
+            // The words before it are what it replaces. While they are held with the
+            // mouse they stay; then they go as soon as there is something instead.
+            let held = those.contains { !$0.released }, there = those.contains { !$0.text.isEmpty }
+            guard held || there else { continue }
+            var j = i
+            while j >= 0, c.cut[j] != nil { hidden[j] = !held; j -= 1 }
+        }
         var out: [Piece] = [], end = text.startIndex
         func place(_ i: Int) {
             for patch in at[i] ?? [] {
                 var new = patch.cuts.compose(patch.text).map {
                     Piece(raw: $0.raw, gap: " ", cut: $0.cut, added: true, placeholder: $0.placeholder,
-                          owner: $0.owner, index: $0.index, text: $0.text)
+                          owner: $0.owner, index: $0.index, text: $0.text, hidden: $0.hidden)
                 }
                 if new.isEmpty {
                     guard patch.live else { continue }
                     new = [Piece(raw: "…", gap: " ", cut: false, added: true, placeholder: true,
                                  owner: patch.cuts, index: 0, text: "")]
-                } else { Self.fit(&new, over: i, now, c.cut) }
+                } else { Self.fit(&new, over: i, now, c.cut.map { $0 != nil }) }
                 out += new
             }
         }
         place(-1)
         for (i, w) in now.enumerated() {
-            out.append(Piece(raw: w.raw, gap: String(text[end..<w.range.lowerBound]), cut: c.cut[i], added: false,
-                             placeholder: false, owner: self, index: i, text: text))
+            out.append(Piece(raw: w.raw, gap: String(text[end..<w.range.lowerBound]), cut: c.cut[i] != nil, added: false,
+                             placeholder: false, owner: self, index: i, text: text, hidden: hidden[i]))
             end = w.range.upperBound
             place(i)
         }
@@ -512,13 +529,13 @@ final class WordCuts {
     /// One flag per word of `text`: is it crossed out?
     func flags(in text: String) -> [Bool] {
         lock.lock(); defer { lock.unlock() }
-        return Self.carry(words, cut, to: Self.split(text)).cut
+        return Self.carry(words, cut, to: Self.split(text)).cut.map { $0 != nil }
     }
 
     func set<S: Sequence>(_ range: S, to on: Bool, in text: String) where S.Element == Int {
         lock.lock(); defer { lock.unlock() }
         rebase(text)
-        for i in range where cut.indices.contains(i) { cut[i] = on }
+        for i in range where cut.indices.contains(i) { cut[i] = on ? Self.now() : nil }
     }
 
     /// `text` without the crossed-out words and with their replacements. A
@@ -980,6 +997,7 @@ final class LiveHUD {
             guard let self = self else { return }
             if self.pendingText == nil { self.pendingText = self.shownText }
             self.flush()
+            if on { DispatchQueue.main.asyncAfter(deadline: .now() + WordCuts.linger + 0.05) { refreshCaption() } }
         }
         let m = LevelMeter(frame: .zero)
         m.isHidden = true
@@ -1460,7 +1478,7 @@ final class LiveHUD {
         if errorText != nil || dot { return }
 
         shownText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        shown = wordCuts.compose(shownText)
+        shown = wordCuts.compose(shownText).filter { !$0.hidden }
         let t = WordCuts.text(shown)
         var display = t
 
@@ -3005,6 +3023,7 @@ final class Patch {
     private let main: RealtimeSession, fast: RealtimeSession?   // Inworld needs no fast one
     private let lock = NSLock()
     private var final: String?
+    private var letGo = false
 
     init(key: String) {
         main = RealtimeSession(key: key)
@@ -3013,11 +3032,15 @@ final class Patch {
     }
     func hear(_ pcm: Data) { main.sendAudio(pcm); fast?.sendAudio(pcm) }
     var live: Bool { lock.lock(); defer { lock.unlock() }; return final == nil }
+    /// The mouse is up: from here it stands in for the words it replaces.
+    var released: Bool { lock.lock(); defer { lock.unlock() }; return letGo }
     var text: String {
         lock.lock(); let f = final; lock.unlock()
         return f ?? ahead(main.textsNow().delta, fast?.textsNow().delta ?? "")
     }
     func finish() {
+        lock.lock(); letGo = true; lock.unlock()
+        refreshCaption()
         main.commit(); fast?.commit()
         DispatchQueue.global(qos: .userInitiated).async {
             let began = Date()
