@@ -22,6 +22,7 @@ import urllib.error
 from datetime import datetime
 
 import talk
+import vocabulary
 from hesitation import without_hesitation
 
 SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
@@ -849,7 +850,9 @@ def notify(title: str, message: str):
     try:
         subprocess.run(
             ["osascript", "-e",
-             f'display notification {json.dumps(message)} with title {json.dumps(title)}'],
+             # Not \u escapes: AppleScript refuses them, and nothing is shown.
+             f'display notification {json.dumps(message, ensure_ascii=False)} '
+             f'with title {json.dumps(title, ensure_ascii=False)}'],
             capture_output=True, timeout=3)
     except Exception:
         pass
@@ -1517,6 +1520,66 @@ def pin_chat():
         notify("Nothing pinned", "Click into a Claude Code chat's message box, then say \u201Cpin this chat\u201D.")
 
 
+def vocabulary_command(raw: str, api_key: str) -> bool:
+    """"Remember the word preloader", "forget the last word". False if this is an
+    ordinary dictation after all."""
+    meant = vocabulary.parse(raw)
+    if not meant:
+        return False
+    what, named = meant
+
+    def ask(system: str, user: str) -> str:
+        return _hedged(lambda: _chat("https://api.openai.com/v1/chat/completions", api_key, {
+            "model": COMMAND_MODEL, "temperature": 0, "max_tokens": 400,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        }, timeout=15), hedge_after=4, limit=15)
+
+    claimed = False
+    try:
+        new: list[dict] = []
+        if what == "add" and named:
+            new = vocabulary.understand(named, ask)
+            if not new and len(named.split()) > 2:
+                return False
+        if not claim_delivery():
+            return True
+        claimed = True
+        clear_command()
+        if what == "add" and not named:      # "remember this word": the selected one
+            word = " ".join(copy_selected_text().split()).strip(".,!?:;\"'«»“”()")
+            if not word or len(word) > 60 or len(word.split()) > 5:
+                notify("Nothing remembered", "Select the word first, or say it: “remember the word preloader”.")
+                return True
+            new = [{"word": word, "heard_as": []}]
+        if what == "add" and not new:        # misheard as an everyday word: never insert it
+            log(f"vocabulary: {named!r} is an ordinary word — not added")
+            notify("Which word?", f"I heard “{named}”. Spell it out, or select it and say “remember this word”.")
+        elif what == "add":
+            vocabulary.add(new)
+            forms = [h for w in new for h in w["heard_as"]]
+            log(f"vocabulary: added {new}")
+            notify("Remembered: " + ", ".join(w["word"] for w in new),
+                   ("Also when I hear “" + "”, “".join(forms) + "”. " if forms else "")
+                   + "Not right? Say “forget the last word”.")
+        else:
+            gone = vocabulary.forget_last() if what == "forget last" else [vocabulary.forget(named, ask)]
+            gone = [g for g in gone if g]
+            log(f"vocabulary: removed {gone}")
+            notify("Forgotten: " + ", ".join(gone) if gone else "Nothing to forget",
+                   "" if gone else "There is no last word to take back." if what == "forget last"
+                   else "That word is not in the vocabulary. The list is in Echo's menu.")
+    except Exception as e:
+        log(f"vocabulary command failed: {e}")
+        if not claimed and not claim_delivery():
+            return True
+        notify("Vocabulary not changed", "Something went wrong. Please say it again.")
+    finally:
+        if claimed:
+            stop_focus_capture()
+            reset_output_language()
+    return True
+
+
 def send_to_pinned_chat(raw: str, clean: str, t0: float):
     """Type `clean` into the pinned chat and submit it."""
     if not claim_delivery():
@@ -1645,6 +1708,8 @@ def process_dictation(t0: float, early: EarlyTranslation | None = None, command:
             # Transcription already happened during the hold; just translate
             # + tidy the text (prettify handles non-English → English).
             raw = spoken
+            if vocabulary_command(raw, openai_key):
+                return
             if command:
                 run_voice_command(raw.strip(), openai_key, t0)
                 return

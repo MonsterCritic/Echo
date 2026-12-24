@@ -127,6 +127,14 @@ The bucket in the dictation caption crosses out everything said so far and turns
 into an undo icon. The text stays in view until you speak again, and undo stays
 for 5 seconds after that. Text left crossed out is not inserted.
 
+### 📖 Words it keeps getting wrong
+Hold Globe and say *"remember the word preloader"*. It works out which word you mean even
+if it hears it wrong, shows what it saved, and uses it from the next dictation. You can add
+what it writes instead: *"remember the word preloader, not application"*. Select a word and
+say *"remember this word"* to take its exact spelling. *"Forget the last word"* takes it
+back, *"forget the word preloader"* removes any. The same list is in the menubar under
+Vocabulary.
+
 ### 📨 Auto send
 Every recording starts with Auto send on: the text is inserted and Return is
 pressed. Switching it off in the caption is for that dictation only.
@@ -323,6 +331,7 @@ If a tool misfires, check `~/Documents/context-helper/rewrite.log` — every act
 | `mac_tools.py` | What Claude may do on the Mac during a conversation (MCP server) |
 | `typing_mode.py` | Typing mode: speech straight into a text field |
 | `voice.py` | Reading aloud: Inworld, with OpenAI as the backup |
+| `vocabulary.py` | Adds and removes vocabulary words by voice |
 | `hesitation.py` | Leaves "um", "uh" and the like out of the text |
 | `globe_listener.swift` | Watches the Globe key, and a mouse button standing in for it |
 | `record_realtime.swift` | Streaming recorder daemon — live caption + realtime transcription (auto-started at login) |
