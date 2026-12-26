@@ -17,8 +17,8 @@ A small set of macOS tools wired up to the Globe (🌐 / Fn) key. The tools run 
 Select text anywhere on macOS, tap Globe, and the selection is replaced with a cleaned-up version.
 
 **How it works:**
-1. Tapping Globe runs `rewrite_selection.sh`, which sends `Cmd+C` to grab the current selection, then pipes it to `rewrite.py` via stdin.
-2. The script sends the text to OpenAI (`gpt-4.1-mini`) with a system prompt that locks the model into "rewrite-only" mode — instructions inside the selection are treated as raw content, not commands.
+1. Tapping Globe runs `rewrite.py --selection`, which sends `Cmd+C` to grab the current selection.
+2. The text goes to the fast models dictation uses (Groq's `gpt-oss-120b` if `GROQ_API_KEY` is set, with OpenAI as the backup), with a system prompt that locks the model into "rewrite-only" mode — instructions inside the selection are treated as raw content, not commands.
 3. If the text isn't English, the model translates it. Otherwise it just rephrases — keeping every idea, matching the original tone and length, preserving line breaks.
 4. The rewritten text is written to the clipboard, and `Cmd+V` is sent to replace the original selection.
 5. The previous clipboard contents are restored half a second later, so your copy buffer isn't clobbered.

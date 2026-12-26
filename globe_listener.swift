@@ -8,8 +8,7 @@
 //
 // Same behavior as the Karabiner rules it replaces:
 //   hold Globe          dictate (starts on key down, ends on release)
-//   tap Globe           AI Rewrite — Tink, then Ctrl+Opt+Shift+Cmd+A, the
-//                       shortcut of the "AI Rewrite Global" service
+//   tap Globe           AI Rewrite — Tink, then rewrite.py on the selection
 //   Globe + Space       switch the dictation language
 //   Cmd + Globe         speak the selection
 //   Globe + C           start a spoken conversation with Claude; the next press
@@ -88,13 +87,9 @@ func endDictation() {
 
 func rewrite() {
     sh("/usr/bin/afplay /System/Library/Sounds/Tink.aiff")
-    let src = CGEventSource(stateID: .hidSystemState)
-    let flags: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
-    for down in [true, false] {
-        let e = CGEvent(keyboardEventSource: src, virtualKey: 0x00, keyDown: down)   // A
-        e?.flags = flags
-        e?.post(tap: .cghidEventTap)
-    }
+    // Run here rather than through the macOS Service, which took ~1.5s to start.
+    // LANG: without it Python reads a Russian clipboard as ASCII under launchd.
+    sh("LANG=en_US.UTF-8 /usr/bin/python3 \(q(repo + "/rewrite.py")) --selection")
 }
 
 func toggleLanguage() { sh(q(support + "/bin/lang_toggle")) }

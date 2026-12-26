@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-AI Rewrite — reads selected text from stdin, rewrites via OpenAI, pastes result.
+AI Rewrite — rewrites the selected text and pastes the result over it.
+
+    rewrite.py --selection   what a Globe tap runs: copies the selection itself
+    rewrite.py               reads the text from stdin (the macOS Service)
 """
 from __future__ import annotations
 import sys
@@ -135,6 +138,22 @@ def call_openai(api_key: str, text: str) -> str:
         return data["choices"][0]["message"]["content"]
 
 
+def rewrite_text(api_key: str, text: str) -> str:
+    """The same fast models dictation uses (Groq first, OpenAI as the backup);
+    plain OpenAI if that fails."""
+    try:
+        import dictate
+        out = dictate.complete([
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user",   "content": f"<rewrite>\n{text}\n</rewrite>"},
+        ], api_key)
+        if out and out.strip():
+            return out.strip("\n")
+    except Exception as e:
+        log(f"fast model failed: {e}")
+    return call_openai(api_key, text)
+
+
 def get_frontmost_process() -> str:
     """Frontmost app name via lsappinfo (~10ms). Unlike osascript → System
     Events, this has no multi-second cold-start under system load."""
@@ -207,7 +226,11 @@ end tell
 
 
 def main():
-    selected = sys.stdin.read()
+    if "--selection" in sys.argv:
+        import dictate
+        selected = dictate.copy_selected_text()
+    else:
+        selected = sys.stdin.read()
     log(f"START — received {len(selected)} chars of input")
 
     if not selected.strip():
@@ -227,7 +250,9 @@ def main():
 
     try:
         log(f"INPUT: {repr(selected)}")
-        result = call_openai(api_key, selected)
+        result = rewrite_text(api_key, selected)
+        # The selection's own trailing line break must survive.
+        result = "\n".join(l.rstrip() for l in result.rstrip().split("\n")) + selected[len(selected.rstrip("\n")):]
         log(f"Success — got {len(result)} chars back")
         log(f"OUTPUT: {repr(result)}")
 
@@ -274,9 +299,11 @@ if __name__ == "__main__":
         main()
     finally:
         # The Automator Quick Action's "Run Shell Script" can otherwise linger
-        # after the script finishes; killing our parent ends it promptly.
+        # after the script finishes; killing our parent ends it promptly. Never
+        # on a Globe tap: there the parent can be the Globe listener itself.
         import os, signal
-        try:
-            os.kill(os.getppid(), signal.SIGTERM)
-        except Exception:
-            pass
+        if "--selection" not in sys.argv:
+            try:
+                os.kill(os.getppid(), signal.SIGTERM)
+            except Exception:
+                pass
