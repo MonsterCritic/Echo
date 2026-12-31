@@ -363,8 +363,11 @@ if let i = args.firstIndex(of: "--capture"), i + 1 < args.count {
 
     // Wait for the dictation to finish. The caller writes the handoff atomically,
     // so seeing the file means the whole text is there.
-    let deadline = Date().addingTimeInterval(180)
-    while Date() < deadline && !FileManager.default.fileExists(atPath: handoff) {
+    // As long as the hold lasts: the caller ends this process when it gives up, and
+    // if it died, this one has a new parent. The hour is only a last resort.
+    let caller = getppid()
+    let deadline = Date().addingTimeInterval(3600)
+    while getppid() == caller && Date() < deadline && !FileManager.default.fileExists(atPath: handoff) {
         usleep(40_000)
     }
     guard let text = try? String(contentsOfFile: handoff, encoding: .utf8) else {

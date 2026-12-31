@@ -292,34 +292,47 @@ def shift_is_down() -> bool:
 _core_graphics = None
 
 
-def wait_for_release(timeout_s: float = 120.0, while_finishing=None, while_held=None) -> bool:
+# How long the recorder may take to hand the text over once the key is up. It
+# normally needs under a second, a few when it has to use its backup.
+HANDOFF_LIMIT_S = 30.0
+# Only against a start flag left behind by a crash: nobody holds a key this long.
+# While the key is down there is no other limit. There used to be one of 120s, and
+# a dictation of 129s was never inserted.
+HOLD_LIMIT_S = 3600.0
+
+
+def wait_for_release(while_finishing=None, while_held=None) -> str:
     """Block until the user releases the key and the recorder has flushed.
 
     The clean "released" signal is: ready flag present AND start flag absent.
     During the hold the start flag is present, so a stale ready flag left over
     from a crashed prior session can't trigger us early — we only proceed once
     Karabiner has removed the start flag (release) and the daemon has written a
-    fresh ready flag (m4a flushed). Returns False on timeout (no real
-    dictation happened)."""
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+    fresh ready flag (m4a flushed).
+
+    "READY", "SUPERSEDED" by a newer hold, or "NOTHING": the key is up and the
+    recorder has not answered."""
+    began = last_held = time.monotonic()
+    while time.monotonic() - last_held < HANDOFF_LIMIT_S and time.monotonic() - began < HOLD_LIMIT_S:
         # A newer hold launched its own copy of this script, so this one's hold
         # never produced a recording (the recorder was not ready, or the key was
         # only tapped). Waiting on regardless meant every such leftover picked up
         # the NEXT dictation too, and pasted it once each.
         if not _still_newest():
             log("superseded by a newer hold while waiting — exiting")
-            return False
+            return "SUPERSEDED"
         released = not os.path.exists(START_FLAG)
         if released and os.path.exists(READY_FLAG):
-            return True
+            return "READY"
+        if not released:
+            last_held = time.monotonic()
         if not released and while_held:
             while_held()
         # Released, but the recorder is still waiting for the final transcript.
         if released and while_finishing:
             while_finishing()
         time.sleep(0.03)
-    return False
+    return "NOTHING"
 
 
 # ── Feedback ──────────────────────────────────────────────────────────────────
@@ -1812,9 +1825,7 @@ def main():
     prewarm_system_events()     # osascript fallback path
     start_focus_capture()       # hold the field being dictated into
 
-    # Block until release. Timeout is generous because it spans the entire
-    # hold; a real hold is seconds, and if nothing arrives the user never
-    # actually dictated, so we just exit.
+    # Block until release, however long the hold is.
     # Start translating as soon as the recorder publishes the text at release,
     # instead of after it has confirmed the final transcript.
     early: list[EarlyTranslation] = []
@@ -1854,10 +1865,20 @@ def main():
             early.append(EarlyTranslation(text, key_for_early))
             log(f"released — translating the text at release early ({len(text)} chars)")
 
-    if not wait_for_release(timeout_s=120.0, while_finishing=start_early,
-                            while_held=watch_shift):
-        log("no recording for this hold — exiting")
+    held_for = [0.0]
+
+    def while_down():
+        held_for[0] = time.time() - launched
+        watch_shift()
+
+    outcome = wait_for_release(while_finishing=start_early, while_held=while_down)
+    if outcome != "READY":
+        log(f"no recording for this hold ({outcome}, held {held_for[0]:.0f}s) — exiting")
         stop_focus_capture()
+        # Not for a tap, which has nothing to insert.
+        if outcome == "NOTHING" and held_for[0] > 1 and not talking[0]:
+            notify("Dictation not inserted",
+                   "The text did not arrive. If the caption showed it, hold Globe again now to bring it back.")
         return
 
     t0 = time.monotonic()   # ≈ the moment the key was released
